@@ -1,0 +1,154 @@
+# Ultimate Log Viewer
+
+[![Build](https://github.com/leckminartor/ultimate-log-viewer/actions/workflows/build.yml/badge.svg)](https://github.com/leckminartor/ultimate-log-viewer/actions/workflows/build.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-lightgrey.svg)](#requirements)
+
+A fast, dark-themed log viewer for Windows. It finds `.log` files on all local
+drives, lists them in one place, and follows the file you select live, with a
+refresh every second.
+
+The app is a single self-contained `.exe`. It does not need a .NET install.
+
+## Features
+
+- **Finds log files on all local drives.** It searches fixed drives for `*.log`
+  files and skips folders that never hold user logs, such as `WinSxS`,
+  `node_modules`, `.git` and package caches.
+- **Live viewer.** Select a file and the viewer shows its content and adds new
+  lines as they are written. It refreshes every second.
+- **Handles growing and rotating logs.** The viewer keeps its read position,
+  detects when a file is truncated or replaced, and waits for a file that is
+  missing to come back.
+- **Large files open fast.** The viewer starts at the end of a large file
+  instead of loading the whole file.
+- **Filter.** Type in the search box to filter the list by file name or folder.
+- **Saved list at startup.** The app shows the log files from the last scan at
+  once and then scans again in the background (when "Scan on startup" is on).
+- **Optional full fast scan.** When the app runs as administrator, it can read
+  the NTFS file table directly and find all `.log` files much faster than a
+  folder walk. Without administrator rights, the app uses the Windows Search
+  index as a fast first pass and then scans the folders in parallel.
+- **Per-drive skip.** A drive is skipped on later fast scans only when its
+  volume serial number, USN journal ID and next USN all match the saved values.
+  Otherwise the drive is read in full.
+- **Stop a scan.** A running scan can be stopped at any time.
+- **Dark theme and DPI support.** The window scales with the display DPI.
+
+## Requirements
+
+- Windows 10 or Windows 11 (64-bit).
+- No .NET runtime is needed to run the published `.exe`.
+- To build from source: [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0).
+- Administrator rights are optional. They are only needed for the full fast scan.
+
+## Download
+
+1. Open the [Releases](https://github.com/leckminartor/ultimate-log-viewer/releases)
+   page.
+2. Download `UltimateLogViewer.exe`.
+3. Run the file. No installer is needed.
+
+## Usage
+
+1. Start `UltimateLogViewer.exe`. The app shows the saved list from the last
+   scan and, if "Scan on startup" is on, searches the local drives again.
+2. Press **Scan again** to search the local drives at any time. Press
+   **Stop scan** to end a running scan.
+3. Type in the filter box to narrow the list by file name or folder.
+4. Select a log file. The viewer shows the file and follows it live. The
+   **LIVE** badge and "Updates every second" show that the viewer is following
+   the file.
+5. Turn **Full fast scan** on or off. This switch is only active when the app
+   runs as administrator.
+6. Open **About** at the bottom of the sidebar to see the version, the author
+   and the links.
+
+## How the scan works
+
+### Full fast scan (administrator)
+
+With administrator rights and "Full fast scan" on, the app reads the NTFS file
+table (`$MFT`) of each local NTFS drive directly. This finds all `.log` files
+on the drive in one pass, including files that the Windows Search index does
+not know.
+
+The app saves the found files and a small per-drive marker to
+`%LOCALAPPDATA%\UltimateLogViewer\scan-cache.json`. On the next fast scan, a
+drive is skipped only when the volume serial number, the USN journal ID and the
+next USN all match the saved values. If one value differs, or the volume
+information cannot be read, the app reads the whole drive again.
+
+### Standard scan (no administrator rights)
+
+Without administrator rights, or with "Full fast scan" off, the app:
+
+1. shows the files that the Windows Search index already knows, then
+2. scans the folders of all fixed drives with several workers in parallel.
+
+Windows Search can be off or have no index. In that case the folder scan
+still finds the files.
+
+### Startup and saved list
+
+The app shows the saved list at once on start. If "Scan on startup" is on, it
+scans in the background and updates the list. If the app is not running as
+administrator, or the full fast scan is off, the saved per-drive markers are
+cleared.
+
+## Privacy
+
+- The app works fully offline. It does not send any data anywhere.
+- The only file it writes is `%LOCALAPPDATA%\UltimateLogViewer\scan-cache.json`.
+  This file holds the list of found log files, the two scan switches and the
+  per-drive markers. It never holds log file content.
+- The app opens a web link only when you click it.
+
+## Build from source
+
+```powershell
+git clone https://github.com/leckminartor/ultimate-log-viewer.git
+cd ultimate-log-viewer
+dotnet build UltimateLogViewer.csproj -c Release
+dotnet publish UltimateLogViewer.csproj -c Release -r win-x64 --self-contained true -o dist
+```
+
+The published single-file app is `dist\UltimateLogViewer.exe`.
+
+## Project structure
+
+| Path | Content |
+| --- | --- |
+| `Program.cs` | App entry point. |
+| `MainForm.cs` | Main window: header, file list, filter, viewer, scan control and `About` link. |
+| `AboutDialog.cs` | About dialog with version, author, donation link and repository link. |
+| `Theme.cs` | Colors, fonts and DPI helpers. |
+| `Controls/Controls.cs` | Custom controls: buttons, toggles, search box, log list, badges, banners and empty states. |
+| `Models/LogFileEntry.cs` | One log file record: path, name, folder, size and last write time. |
+| `Services/LogScanner.cs` | Drive scan: NTFS file table, Windows Search first pass, parallel folder scan. |
+| `Services/NtfsFileTableFinder.cs` | Reads the NTFS `$MFT` per drive and checks the per-drive skip marker. |
+| `Services/NtfsMftReader.cs` | Low-level `$MFT` reader: boot sector, record runs and record parsing. |
+| `Services/WindowsSearchFinder.cs` | Queries the Windows Search index for `.log` files. |
+| `Services/LogTailer.cs` | Follows a log file, reads new bytes and detects truncation or replacement. |
+| `Services/ScanCache.cs` | Saves and loads the scan cache file. |
+| `UltimateLogViewer.csproj` | Project file: .NET 8 WinForms, single-file publish, version and product data. |
+| `app.ico` | App icon. |
+
+## Contributing
+
+Ideas and bug reports are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md)
+first.
+
+## Security
+
+Read [SECURITY.md](SECURITY.md) for how to report a security problem.
+
+## License
+
+This project uses the MIT License. See [LICENSE](LICENSE).
+
+## Author
+
+Klaus Perner
+
+Donations: https://paypal.me/klausminator
