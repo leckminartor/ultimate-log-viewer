@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v5
+
+      - name: Install .NET 8
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Read the version from the tag
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} is not a version tag like v1.0.1."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the app
+        run: dotnet publish UltimateLogViewer.csproj -c Release -r win-x64 --self-contained true -p:Version=${{ steps.version.outputs.version }} -o dist
+
+      - name: Create the release and attach the app
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="${{ steps.version.outputs.version }}"
+          hash="$(sha256sum dist/UltimateLogViewer.exe | cut -d' ' -f1)"
+          notes="$(printf '## Ultimate Log Viewer %s\n\n### Checksum\n\nSHA-256 of `UltimateLogViewer.exe`:\n\n```\n%s\n```\n\nSee [README.md](https://github.com/%s#readme) for usage and build steps.\n' "$version" "$hash" "$GITHUB_REPOSITORY")"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/UltimateLogViewer.exe --clobber
+            gh release edit "$tag" --title "Ultimate Log Viewer $version" --notes "$notes"
+            echo "Replaced UltimateLogViewer.exe in release $tag."
+          else
+            gh release create "$tag" dist/UltimateLogViewer.exe --title "Ultimate Log Viewer $version" --notes "$notes"
+            echo "Created release $tag with UltimateLogViewer.exe."
+          fi

@@ -125,6 +125,13 @@ dotnet publish UltimateLogViewer.csproj -c Release -r win-x64 --self-contained t
 
 The published single-file app is `dist\UltimateLogViewer.exe`.
 
+### Releases
+
+The `Release` workflow builds and publishes a new version when you push a
+version tag like `v1.0.1`. It creates a GitHub release for the tag, attaches
+`UltimateLogViewer.exe` and adds the SHA-256 checksum to the release notes.
+The tag version is set as the app version, so the About dialog shows it.
+
 ## Project structure
 
 | Path | Content |

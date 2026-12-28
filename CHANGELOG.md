@@ -7,6 +7,11 @@ This project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- GitHub Actions workflow that builds the app and attaches `UltimateLogViewer.exe`
+  to a GitHub release when a version tag like `v1.0.1` is pushed.
+
 ## [1.0.0] - 2026-12-28
 
 ### Added
