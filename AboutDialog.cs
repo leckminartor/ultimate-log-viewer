@@ -225,7 +225,8 @@ internal sealed class AboutDialog : Form
         int versionLeft = width - padding - versionWidth;
         int textWidth = Math.Max(S(60), versionLeft - S(8) - textLeft);
         _titleLabel.SetBounds(textLeft, S(19), textWidth, S(28));
-        _authorLabel.SetBounds(textLeft + 1, S(47), width - textLeft - padding, S(22));
+        int authorWidth = Math.Max(S(60), versionLeft - S(8) - (textLeft + 1));
+        _authorLabel.SetBounds(textLeft + 1, S(47), authorWidth, S(22));
         _versionLabel.SetBounds(versionLeft, S(47), versionWidth, S(22));
 
         _divider.SetBounds(padding, S(88), Math.Max(S(40), width - padding * 2), 1);

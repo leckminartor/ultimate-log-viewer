@@ -10,6 +10,16 @@ refresh every second.
 
 The app is a single self-contained `.exe`. It does not need a .NET install.
 
+## Screenshots
+
+Main window with a live log file:
+
+![Ultimate Log Viewer main window](docs/screenshots/main-window.png)
+
+About dialog:
+
+![About Ultimate Log Viewer dialog](docs/screenshots/about.png)
+
 ## Features
 
 - **Finds log files on all local drives.** It searches fixed drives for `*.log`
@@ -133,6 +143,7 @@ The published single-file app is `dist\UltimateLogViewer.exe`.
 | `Services/ScanCache.cs` | Saves and loads the scan cache file. |
 | `UltimateLogViewer.csproj` | Project file: .NET 8 WinForms, single-file publish, version and product data. |
 | `app.ico` | App icon. |
+| `docs/screenshots/` | Screenshots used in this README. |
 
 ## Contributing
 
