@@ -60,12 +60,13 @@ public sealed class NtfsFileTableFinder
         Action<LogFileEntry> onFound,
         Action<string, int> onProgress,
         CancellationToken cancellationToken,
-        FastScanCache? previous = null)
+        FastScanCache? previous = null,
+        IReadOnlySet<string>? allowedRoots = null)
     {
         var coveredRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var volumes = new Dictionary<string, VolumeScanKey>(StringComparer.OrdinalIgnoreCase);
         int count = 0;
-        string[] roots = GetFixedNtfsRoots();
+        string[] roots = GetFixedNtfsRoots(allowedRoots);
         if (roots.Length == 0)
         {
             return new NtfsFileTableScanResult(0, coveredRoots, volumes);
@@ -120,7 +121,7 @@ public sealed class NtfsFileTableFinder
         return new NtfsFileTableScanResult(count, coveredRoots, volumes);
     }
 
-    private static string[] GetFixedNtfsRoots()
+    private static string[] GetFixedNtfsRoots(IReadOnlySet<string>? allowedRoots)
     {
         var roots = new List<string>();
         try
@@ -131,7 +132,8 @@ public sealed class NtfsFileTableFinder
                 {
                     if (drive.IsReady &&
                         drive.DriveType == DriveType.Fixed &&
-                        string.Equals(drive.DriveFormat, "NTFS", StringComparison.OrdinalIgnoreCase))
+                        string.Equals(drive.DriveFormat, "NTFS", StringComparison.OrdinalIgnoreCase) &&
+                        (allowedRoots is null || allowedRoots.Contains(drive.RootDirectory.FullName)))
                     {
                         roots.Add(drive.RootDirectory.FullName);
                     }

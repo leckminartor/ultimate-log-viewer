@@ -80,6 +80,10 @@ internal sealed class FlatButton : BufferedControl
     public FlatButton()
     {
         SetStyle(ControlStyles.Selectable, true);
+        // The button calls PerformClick itself in OnMouseUp. Without this,
+        // the base Control class raises a second Click for the same mouse
+        // click, so a Click handler runs twice.
+        SetStyle(ControlStyles.StandardClick | ControlStyles.StandardDoubleClick, false);
         TabStop = true;
         Cursor = Cursors.Hand;
         AccessibleRole = AccessibleRole.PushButton;
@@ -698,12 +702,43 @@ internal sealed class SearchBox : BufferedControl
             _hoverClear = false;
             Invalidate();
         };
+        _textBox.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                if (e.Shift)
+                {
+                    SearchPreviousRequested?.Invoke(this, EventArgs.Empty);
+                }
+                else
+                {
+                    SearchNextRequested?.Invoke(this, EventArgs.Empty);
+                }
+
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+            else if (e.KeyCode == Keys.Escape && _textBox.TextLength > 0)
+            {
+                _textBox.Clear();
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+        };
         Controls.Add(_textBox);
     }
 
     public event EventHandler? QueryChanged;
+    public event EventHandler? SearchNextRequested;
+    public event EventHandler? SearchPreviousRequested;
 
     public string Query => _textBox.Text;
+
+    public void SetPlaceholder(string placeholder, string accessibleName)
+    {
+        _textBox.PlaceholderText = placeholder;
+        _textBox.AccessibleName = accessibleName;
+    }
 
     public void Clear()
     {
@@ -714,6 +749,12 @@ internal sealed class SearchBox : BufferedControl
     public void FocusInput()
     {
         _textBox.Focus();
+    }
+
+    public void SelectAllInput()
+    {
+        _textBox.Focus();
+        _textBox.SelectAll();
     }
 
     public void RefreshMetrics()
@@ -1341,7 +1382,7 @@ internal sealed class LogListBox : ListBox
 
     public LogListBox()
     {
-        DrawMode = DrawMode.OwnerDrawFixed;
+        DrawMode = DrawMode.OwnerDrawVariable;
         BorderStyle = BorderStyle.None;
         BackColor = Theme.Sidebar;
         ForeColor = Theme.TextPrimary;
@@ -1359,6 +1400,31 @@ internal sealed class LogListBox : ListBox
     {
         ItemHeight = S(74);
         Invalidate();
+    }
+
+    protected override void OnMeasureItem(MeasureItemEventArgs e)
+    {
+        base.OnMeasureItem(e);
+        if (e.Index >= 0 && e.Index < Items.Count && Items[e.Index] is Models.LogGroupHeader)
+        {
+            e.ItemHeight = S(34);
+        }
+        else
+        {
+            e.ItemHeight = S(74);
+        }
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        // A group header is a label, not a file. Clicking it selects nothing.
+        int index = IndexFromPoint(e.Location);
+        if (index >= 0 && index < Items.Count && Items[index] is Models.LogGroupHeader)
+        {
+            return;
+        }
+
+        base.OnMouseDown(e);
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -1432,6 +1498,12 @@ internal sealed class LogListBox : ListBox
     {
         if (e.Index < 0 || e.Index >= Items.Count)
         {
+            return;
+        }
+
+        if (Items[e.Index] is Models.LogGroupHeader header)
+        {
+            DrawGroupHeader(e.Graphics, e.Bounds, header);
             return;
         }
 
@@ -1522,6 +1594,43 @@ internal sealed class LogListBox : ListBox
         g.DrawLine(separator, textLeft, bounds.Bottom - 1, bounds.Right - S(14), bounds.Bottom - 1);
     }
 
+    private void DrawGroupHeader(Graphics g, Rectangle bounds, Models.LogGroupHeader header)
+    {
+        using (var background = new SolidBrush(Theme.Sidebar))
+        {
+            g.FillRectangle(background, bounds);
+        }
+
+        using var separator = new Pen(Theme.BorderSoft, 1f);
+        g.DrawLine(separator, S(24), bounds.Bottom - 1, bounds.Right - S(18), bounds.Bottom - 1);
+
+        Font font = Theme.Ui(8.25f, FontStyle.Bold);
+        try
+        {
+            var flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
+            string count = header.Count == 1 ? "1 file" : $"{header.Count} files";
+            TextRenderer.DrawText(
+                g,
+                count,
+                font,
+                new Rectangle(bounds.Right - S(102), bounds.Y, S(84), bounds.Height),
+                Theme.TextMuted,
+                flags | TextFormatFlags.Right);
+
+            TextRenderer.DrawText(
+                g,
+                header.Name.ToUpperInvariant(),
+                font,
+                new Rectangle(S(24), bounds.Y, Math.Max(10, bounds.Width - S(24) - S(112)), bounds.Height),
+                Theme.TextSecondary,
+                flags);
+        }
+        finally
+        {
+            font.Dispose();
+        }
+    }
+
     private int S(float pixels)
     {
         return (int)Math.Round(pixels * DeviceDpi / 96f);
@@ -1587,4 +1696,55 @@ internal sealed class LogListBox : ListBox
 
     [System.Runtime.InteropServices.DllImport("uxtheme.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
     private static extern int SetWindowTheme(IntPtr hWnd, string pszSubAppName, string? pszSubIdList);
+}
+
+/// <summary>
+/// Creates dark context menus that match the app colors.
+/// </summary>
+internal static class DarkMenu
+{
+    public static ContextMenuStrip Create()
+    {
+        var menu = new ContextMenuStrip
+        {
+            BackColor = Theme.Surface,
+            ForeColor = Theme.TextPrimary,
+            ShowImageMargin = false,
+            ShowCheckMargin = false,
+            Renderer = new ToolStripProfessionalRenderer(new DarkColors()) { RoundedEdges = false },
+        };
+        return menu;
+    }
+
+    public static ToolStripMenuItem Add(ContextMenuStrip menu, string text, Action action, Func<bool>? enabled = null)
+    {
+        var item = new ToolStripMenuItem(text)
+        {
+            ForeColor = Theme.TextPrimary,
+            BackColor = Theme.Surface,
+        };
+        item.Click += (_, _) => action();
+        if (enabled is not null)
+        {
+            menu.Opening += (_, _) => item.Enabled = enabled();
+        }
+
+        menu.Items.Add(item);
+        return item;
+    }
+
+    private sealed class DarkColors : ProfessionalColorTable
+    {
+        public override Color ToolStripDropDownBackground => Theme.Surface;
+        public override Color ImageMarginGradientBegin => Theme.Surface;
+        public override Color ImageMarginGradientMiddle => Theme.Surface;
+        public override Color ImageMarginGradientEnd => Theme.Surface;
+        public override Color MenuBorder => Theme.Border;
+        public override Color MenuItemBorder => Theme.Selection;
+        public override Color MenuItemSelected => Theme.Selection;
+        public override Color MenuItemSelectedGradientBegin => Theme.Selection;
+        public override Color MenuItemSelectedGradientEnd => Theme.Selection;
+        public override Color SeparatorDark => Theme.Border;
+        public override Color SeparatorLight => Theme.Border;
+    }
 }

@@ -58,9 +58,25 @@ public sealed class LogScanner
         Action<string, int> onProgress,
         bool useNtfsFileTable,
         FastScanCache? fastScanCache,
+        ScanScope? scope,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        ScanScope activeScope = scope ?? ScanScope.Default;
+
+        // Every finder reports through this callback, so the drive limit and the
+        // excluded folders apply to file table results, index results and the
+        // folder walk alike.
+        Func<LogFileEntry, bool> emit = entry =>
+        {
+            if (!activeScope.AllowsPath(entry.FullPath))
+            {
+                return false;
+            }
+
+            onFound(entry);
+            return true;
+        };
 
         // Optional full fast scan: read the NTFS file table directly. This needs
         // administrator rights; without them, the normal scan below runs.
@@ -73,8 +89,11 @@ public sealed class LogScanner
             try
             {
                 onProgress("NTFS file table", 0);
+                IReadOnlySet<string>? allowedRoots = activeScope.IncludedDrives.Count == 0
+                    ? null
+                    : new HashSet<string>(activeScope.IncludedDrives, StringComparer.OrdinalIgnoreCase);
                 NtfsFileTableScanResult fast = await Task.Run(
-                    () => new NtfsFileTableFinder().Find(onFound, onProgress, cancellationToken, fastScanCache),
+                    () => new NtfsFileTableFinder().Find(entry => emit(entry), onProgress, cancellationToken, fastScanCache, allowedRoots),
                     cancellationToken).ConfigureAwait(false);
                 offsetCount = fast.Count;
                 coveredRoots = fast.CoveredRoots;
@@ -104,8 +123,10 @@ public sealed class LogScanner
                 foreach (LogFileEntry entry in quick)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    onFound(entry);
-                    offsetCount++;
+                    if (emit(entry))
+                    {
+                        offsetCount++;
+                    }
                 }
             }
             catch (OperationCanceledException)
@@ -118,7 +139,7 @@ public sealed class LogScanner
             }
         }
 
-        var state = new ScanState(onFound, onProgress, cancellationToken, offsetCount, coveredRoots);
+        var state = new ScanState(entry => emit(entry), onProgress, cancellationToken, offsetCount, coveredRoots, activeScope);
 
         // Start where users usually keep logs, then cover every fixed drive.
         state.EnqueueRoot(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
@@ -168,6 +189,7 @@ public sealed class LogScanner
         private readonly ConcurrentQueue<string> _queue = new();
         private readonly int _foundOffset;
         private readonly HashSet<string> _coveredRoots;
+        private readonly ScanScope _scope;
         private int _pending;
         private int _found;
         private long _lastProgressTicks;
@@ -177,13 +199,15 @@ public sealed class LogScanner
             Action<string, int> onProgress,
             CancellationToken cancellationToken,
             int foundOffset,
-            HashSet<string> coveredRoots)
+            HashSet<string> coveredRoots,
+            ScanScope scope)
         {
             _onFound = onFound;
             _onProgress = onProgress;
             _cancellationToken = cancellationToken;
             _foundOffset = foundOffset;
             _coveredRoots = coveredRoots;
+            _scope = scope;
         }
 
         public int FoundCount => Volatile.Read(ref _found);
@@ -210,7 +234,11 @@ public sealed class LogScanner
                 return;
             }
 
-            if (Directory.Exists(full) && !IsCoveredByFileTable(full) && _visited.TryAdd(full, 0))
+            if (Directory.Exists(full) &&
+                _scope.AllowsDrive(Path.GetPathRoot(full)) &&
+                !_scope.IsExcluded(full) &&
+                !IsCoveredByFileTable(full) &&
+                _visited.TryAdd(full, 0))
             {
                 Interlocked.Increment(ref _pending);
                 _queue.Enqueue(full);
@@ -313,6 +341,11 @@ public sealed class LogScanner
                             child = NormalizeDirectory(entry.FullPath);
                         }
                         catch
+                        {
+                            continue;
+                        }
+
+                        if (_scope.IsExcluded(child))
                         {
                             continue;
                         }

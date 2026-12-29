@@ -1,5 +1,6 @@
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Runtime.InteropServices;
 
 namespace UltimateLogViewer;
 
@@ -37,6 +38,27 @@ internal static class Theme
     public static Font Mono(float size)
     {
         return new Font(MonoFamily, size, FontStyle.Regular, GraphicsUnit.Point);
+    }
+
+    public static void ApplyDarkTitleBar(IntPtr handle)
+    {
+        try
+        {
+            int enabled = 1;
+            if (DwmSetWindowAttribute(handle, 20, ref enabled, sizeof(int)) != 0)
+            {
+                DwmSetWindowAttribute(handle, 19, ref enabled, sizeof(int));
+            }
+
+            int captionColor = 0x0016100B; // COLORREF for the header color #0B1016
+            DwmSetWindowAttribute(handle, 35, ref captionColor, sizeof(int));
+            int captionText = 0x00F3EDE6; // COLORREF for #E6EDF3
+            DwmSetWindowAttribute(handle, 36, ref captionText, sizeof(int));
+        }
+        catch
+        {
+            // Older Windows versions keep the standard title bar.
+        }
     }
 
     public static GraphicsPath RoundedRect(RectangleF rect, float radius)
@@ -85,4 +107,7 @@ internal static class Theme
 
         return FontFamily.GenericSansSerif.Name;
     }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 }

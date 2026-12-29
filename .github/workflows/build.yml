@@ -26,5 +26,79 @@ jobs:
       - name: Build
         run: dotnet build UltimateLogViewer.csproj -c Release
 
+      - name: Run tests
+        run: dotnet test tests/UltimateLogViewer.Tests/UltimateLogViewer.Tests.csproj -c Release
+
       - name: Publish
         run: dotnet publish UltimateLogViewer.csproj -c Release -r win-x64 --self-contained true -o dist
+
+      - name: Smoke test the published app
+        shell: pwsh
+        run: |
+          Add-Type @"
+          using System;
+          using System.Text;
+          using System.Collections.Generic;
+          using System.Runtime.InteropServices;
+          public static class SmokeProbe {
+              public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+              [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr lParam);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int max);
+              public static List<string> Texts(IntPtr parent) {
+                  var list = new List<string>();
+                  EnumChildWindows(parent, (h, l) => {
+                      var sb = new StringBuilder(1024);
+                      GetWindowText(h, sb, 1024);
+                      if (sb.Length > 0) list.Add(sb.ToString());
+                      return true;
+                  }, IntPtr.Zero);
+                  return list;
+              }
+          }
+          "@
+          $logFile = Join-Path $env:TEMP ("ulv-smoke-" + [Guid]::NewGuid().ToString("N") + ".log")
+          Set-Content -Path $logFile -Value "2026-01-01 00:00:00 INFO smoke test file opened" -Encoding UTF8
+          $process = Start-Process -FilePath dist\UltimateLogViewer.exe -ArgumentList ('"' + $logFile + '"') -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(45)
+            while ((Get-Date) -lt $deadline -and -not $process.HasExited -and $process.MainWindowHandle -eq 0) {
+              Start-Sleep -Milliseconds 500
+              $process.Refresh()
+            }
+            if ($process.HasExited) {
+              throw "The app exited early with code $($process.ExitCode)."
+            }
+            if ($process.MainWindowHandle -eq 0) {
+              throw "The main window did not appear within 45 seconds."
+            }
+            if ($process.MainWindowTitle -ne "Ultimate Log Viewer") {
+              throw "Unexpected main window title: $($process.MainWindowTitle)"
+            }
+            $title = $process.MainWindowTitle
+            $fileName = Split-Path -Leaf $logFile
+            $opened = $false
+            $deadline = (Get-Date).AddSeconds(30)
+            while ((Get-Date) -lt $deadline -and -not $process.HasExited) {
+              $texts = [SmokeProbe]::Texts($process.MainWindowHandle)
+              if ($texts -contains $fileName -and $texts -contains "LIVE") {
+                $opened = $true
+                break
+              }
+              Start-Sleep -Milliseconds 300
+              $process.Refresh()
+            }
+            if (-not $opened) {
+              throw "The file passed on the command line did not open in the viewer."
+            }
+            $null = $process.CloseMainWindow()
+            if (-not $process.WaitForExit(10000)) {
+              $process.Kill()
+              throw "The app did not close within 10 seconds."
+            }
+            Write-Host "Smoke test passed. Main window opened: $title. Viewer opened: $fileName"
+          } finally {
+            if (-not $process.HasExited) {
+              $process.Kill()
+            }
+            Remove-Item $logFile -ErrorAction SilentlyContinue
+          }

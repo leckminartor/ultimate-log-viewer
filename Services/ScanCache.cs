@@ -9,6 +9,10 @@ public sealed class ScanCacheData
     public DateTime SavedAtUtc { get; set; }
     public bool ScanOnStartup { get; set; } = true;
     public bool FullFastScan { get; set; } = true;
+    public bool HideCacheLogs { get; set; } = true;
+    public bool GroupByApp { get; set; } = true;
+    public List<string> IncludedDrives { get; set; } = new();
+    public List<string> ExcludedFolders { get; set; } = new();
     public List<CachedLogFile> Files { get; set; } = new();
     public List<CachedVolume> Volumes { get; set; } = new();
 }
@@ -32,6 +36,10 @@ public sealed record ScanCacheLoadResult(
     DateTime SavedAtUtc,
     bool ScanOnStartup,
     bool FullFastScan,
+    bool HideCacheLogs,
+    bool GroupByApp,
+    IReadOnlyList<string> IncludedDrives,
+    IReadOnlyList<string> ExcludedFolders,
     List<LogFileEntry> Entries,
     IReadOnlyDictionary<string, VolumeScanKey> Volumes);
 
@@ -48,9 +56,9 @@ public sealed class ScanCache
     private const long MaxCacheBytes = 64L * 1024 * 1024;
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = false };
 
-    public ScanCache()
+    public ScanCache(string? cachePath = null)
     {
-        CachePath = Path.Combine(
+        CachePath = cachePath ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "UltimateLogViewer",
             "scan-cache.json");
@@ -134,10 +142,47 @@ public sealed class ScanCache
                 }
             }
 
+            // Options added in later versions are optional in old cache files.
+            // Without them the app uses the defaults: all drives, no excluded folders.
+            var includedDrives = new List<string>();
+            if (data.IncludedDrives is not null)
+            {
+                foreach (string? drive in data.IncludedDrives)
+                {
+                    string root = ScanScope.NormalizeDriveRoot(drive);
+                    if (root.Length > 0 && !includedDrives.Contains(root, StringComparer.OrdinalIgnoreCase))
+                    {
+                        includedDrives.Add(root);
+                    }
+                }
+            }
+
+            var excludedFolders = new List<string>();
+            if (data.ExcludedFolders is not null)
+            {
+                foreach (string? folder in data.ExcludedFolders)
+                {
+                    string full = ScanScope.NormalizeFolder(folder);
+                    if (full.Length > 0 && !excludedFolders.Contains(full, StringComparer.OrdinalIgnoreCase))
+                    {
+                        excludedFolders.Add(full);
+                    }
+                }
+            }
+
             DateTime savedAt = data.SavedAtUtc.Kind == DateTimeKind.Unspecified
                 ? DateTime.SpecifyKind(data.SavedAtUtc, DateTimeKind.Utc)
                 : data.SavedAtUtc.ToUniversalTime();
-            return new ScanCacheLoadResult(savedAt, data.ScanOnStartup, data.FullFastScan, entries, volumes);
+            return new ScanCacheLoadResult(
+                savedAt,
+                data.ScanOnStartup,
+                data.FullFastScan,
+                data.HideCacheLogs,
+                data.GroupByApp,
+                includedDrives,
+                excludedFolders,
+                entries,
+                volumes);
         }
         catch
         {
@@ -150,7 +195,10 @@ public sealed class ScanCache
         IReadOnlyList<LogFileEntry> entries,
         bool scanOnStartup,
         bool fullFastScan,
-        IReadOnlyDictionary<string, VolumeScanKey>? volumes = null)
+        IReadOnlyDictionary<string, VolumeScanKey>? volumes = null,
+        bool hideCacheLogs = true,
+        bool groupByApp = true,
+        ScanScope? scope = null)
     {
         try
         {
@@ -161,8 +209,16 @@ public sealed class ScanCache
                 SavedAtUtc = savedAtUtc,
                 ScanOnStartup = scanOnStartup,
                 FullFastScan = fullFastScan,
+                HideCacheLogs = hideCacheLogs,
+                GroupByApp = groupByApp,
                 Files = new List<CachedLogFile>(entries.Count),
             };
+
+            if (scope is not null)
+            {
+                data.IncludedDrives = new List<string>(scope.IncludedDrives);
+                data.ExcludedFolders = new List<string>(scope.ExcludedFolders);
+            }
 
             if (volumes is not null)
             {

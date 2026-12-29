@@ -1,6 +1,6 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using UltimateLogViewer.Controls;
+using UltimateLogViewer.Services;
 
 namespace UltimateLogViewer;
 
@@ -8,7 +8,6 @@ internal sealed class AboutDialog : Form
 {
     public const string AuthorName = "Klaus Perner";
     public const string DonationUrl = "https://paypal.me/klausminator";
-    public const string RepositoryUrl = "https://github.com/leckminartor/ultimate-log-viewer";
 
     private readonly BrandMark _brandMark = new();
     private readonly Label _titleLabel = new();
@@ -19,7 +18,14 @@ internal sealed class AboutDialog : Form
     private readonly LinkLabel _donationLink = new();
     private readonly Label _repositoryLabel = new();
     private readonly LinkLabel _repositoryLink = new();
+    private readonly Label _updateLabel = new();
+    private readonly LinkLabel _updateActionLink = new();
+    private readonly Label _updateStatusLabel = new();
+    private readonly LinkLabel _releaseLink = new();
     private readonly FlatButton _closeButton = new();
+
+    private CancellationTokenSource? _updateCts;
+    private bool _checkingUpdates;
 
     public AboutDialog()
     {
@@ -77,7 +83,30 @@ internal sealed class AboutDialog : Form
 
         _repositoryLabel.Text = "GitHub :";
         SetupRowLabel(_repositoryLabel);
-        SetupRowLink(_repositoryLink, RepositoryUrl, "GitHub repository : " + RepositoryUrl);
+        SetupRowLink(_repositoryLink, UpdateChecker.RepositoryUrl, "GitHub repository : " + UpdateChecker.RepositoryUrl);
+
+        _updateLabel.Text = "Updates :";
+        SetupRowLabel(_updateLabel);
+        SetupActionLink(_updateActionLink, "Check for updates", "Check for updates", CheckForUpdates);
+
+        _updateStatusLabel.Font = Theme.Ui(9f);
+        _updateStatusLabel.ForeColor = Theme.TextSecondary;
+        _updateStatusLabel.BackColor = Theme.Canvas;
+        _updateStatusLabel.TextAlign = ContentAlignment.MiddleLeft;
+        _updateStatusLabel.AutoSize = false;
+        _updateStatusLabel.AutoEllipsis = true;
+        _updateStatusLabel.UseMnemonic = false;
+        _updateStatusLabel.TabStop = false;
+        _updateStatusLabel.AccessibleName = "Update check result";
+
+        SetupActionLink(_releaseLink, "Open the release page", "Open the release page", () =>
+        {
+            if (_releaseLink.Tag is string url)
+            {
+                OpenUrl(url);
+            }
+        });
+        _releaseLink.Visible = false;
 
         _closeButton.Text = "Close";
         _closeButton.Accent = true;
@@ -95,6 +124,10 @@ internal sealed class AboutDialog : Form
             _donationLink,
             _repositoryLabel,
             _repositoryLink,
+            _updateLabel,
+            _updateActionLink,
+            _updateStatusLabel,
+            _releaseLink,
             _closeButton,
         });
     }
@@ -153,6 +186,104 @@ internal sealed class AboutDialog : Form
         };
     }
 
+    private static void SetupActionLink(LinkLabel link, string text, string accessibleName, Action onClick)
+    {
+        link.Text = text;
+        link.Font = Theme.Ui(9.75f);
+        link.BackColor = Theme.Canvas;
+        link.LinkColor = Theme.Accent;
+        link.ActiveLinkColor = Theme.AccentLight;
+        link.VisitedLinkColor = Theme.Accent;
+        link.DisabledLinkColor = Theme.TextMuted;
+        link.LinkBehavior = LinkBehavior.HoverUnderline;
+        link.TextAlign = ContentAlignment.MiddleLeft;
+        link.AutoSize = false;
+        link.UseMnemonic = false;
+        link.TabStop = true;
+        link.AccessibleName = accessibleName;
+        link.LinkClicked += (_, _) => onClick();
+        link.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode is Keys.Enter or Keys.Space)
+            {
+                onClick();
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+        };
+    }
+
+    private async void CheckForUpdates()
+    {
+        if (_checkingUpdates)
+        {
+            return;
+        }
+
+        _checkingUpdates = true;
+        _updateActionLink.Enabled = false;
+        _updateActionLink.LinkColor = Theme.TextMuted;
+        _releaseLink.Visible = false;
+        _updateStatusLabel.Text = "Checking for updates…";
+        _updateCts?.Cancel();
+        _updateCts?.Dispose();
+        _updateCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        try
+        {
+            UpdateCheckResult result = await UpdateChecker.CheckAsync(GetAppVersion(), _updateCts.Token);
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            if (result.UpdateAvailable)
+            {
+                _updateStatusLabel.Text = $"Version {result.LatestVersion} is available. You have {result.CurrentVersion}.";
+                _releaseLink.Tag = result.ReleaseUrl;
+                _releaseLink.Visible = true;
+                LayoutContent();
+            }
+            else
+            {
+                _updateStatusLabel.Text = $"You have the latest version ({result.CurrentVersion}).";
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (!IsDisposed)
+            {
+                _updateStatusLabel.Text = "The update check took too long. Try again later.";
+            }
+        }
+        catch
+        {
+            if (!IsDisposed)
+            {
+                _updateStatusLabel.Text = "Could not check for updates. Check your internet connection.";
+            }
+        }
+        finally
+        {
+            _checkingUpdates = false;
+            if (!IsDisposed)
+            {
+                _updateActionLink.Enabled = true;
+                _updateActionLink.LinkColor = Theme.Accent;
+                _updateActionLink.Text = "Check again";
+                _updateActionLink.Invalidate();
+            }
+        }
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        _updateCts?.Cancel();
+        _updateCts?.Dispose();
+        _updateCts = null;
+        base.OnFormClosed(e);
+    }
+
     private int S(float pixels)
     {
         return (int)Math.Round(pixels * DeviceDpi / 96f);
@@ -161,34 +292,13 @@ internal sealed class AboutDialog : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
-        ApplyDarkTitleBar();
-    }
-
-    private void ApplyDarkTitleBar()
-    {
-        try
-        {
-            int enabled = 1;
-            if (DwmSetWindowAttribute(Handle, 20, ref enabled, sizeof(int)) != 0)
-            {
-                DwmSetWindowAttribute(Handle, 19, ref enabled, sizeof(int));
-            }
-
-            int captionColor = 0x0016100B; // COLORREF for the header color #0B1016
-            DwmSetWindowAttribute(Handle, 35, ref captionColor, sizeof(int));
-            int captionText = 0x00F3EDE6; // COLORREF for #E6EDF3
-            DwmSetWindowAttribute(Handle, 36, ref captionText, sizeof(int));
-        }
-        catch
-        {
-            // Older Windows versions keep the standard title bar.
-        }
+        Theme.ApplyDarkTitleBar(Handle);
     }
 
     protected override void OnLoad(EventArgs e)
     {
         base.OnLoad(e);
-        ClientSize = new Size(S(480), S(224));
+        ClientSize = new Size(S(480), S(312));
         LayoutContent();
     }
 
@@ -243,6 +353,16 @@ internal sealed class AboutDialog : Form
         _repositoryLabel.SetBounds(padding, repositoryTop, S(84), rowHeight);
         _repositoryLink.SetBounds(linkLeft, repositoryTop, linkWidth, rowHeight);
 
+        int updateTop = S(164);
+        _updateLabel.SetBounds(padding, updateTop, S(84), rowHeight);
+        _updateActionLink.SetBounds(linkLeft, updateTop, linkWidth, rowHeight);
+
+        int statusTop = S(194);
+        _updateStatusLabel.SetBounds(padding, statusTop, Math.Max(S(80), width - padding * 2), S(20));
+
+        int releaseTop = S(220);
+        _releaseLink.SetBounds(padding, releaseTop, Math.Max(S(80), width - padding * 2), S(22));
+
         _closeButton.SetBounds(width - padding - S(110), height - S(20) - S(38), S(110), S(38));
     }
 
@@ -258,6 +378,4 @@ internal sealed class AboutDialog : Form
         }
     }
 
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 }

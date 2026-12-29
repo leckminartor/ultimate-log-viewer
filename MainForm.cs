@@ -29,6 +29,15 @@ public sealed class MainForm : Form
         Failed,
     }
 
+    private enum WatchBadge
+    {
+        Opening,
+        Live,
+        Paused,
+        Waiting,
+        Unavailable,
+    }
+
     private sealed record ScanEvent(
         int ScanId,
         ScanEventKind Kind,
@@ -50,7 +59,7 @@ public sealed class MainForm : Form
     private readonly HashSet<string> _scanResultPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentQueue<ScanEvent> _scanEvents = new();
     private readonly LogScanner _scanner = new();
-    private readonly ScanCache _scanCache = new();
+    private readonly ScanCache _scanCache;
     private readonly System.Windows.Forms.Timer _queueTimer = new() { Interval = QueueDrainIntervalMs };
     private readonly System.Windows.Forms.Timer _pollTimer = new() { Interval = PollIntervalMs };
     private readonly ToolTip _toolTip = new() { InitialDelay = 350, ReshowDelay = 100, AutoPopDelay = 12000 };
@@ -78,9 +87,28 @@ public sealed class MainForm : Form
     private PillBadge _liveBadge = null!;
     private Label _liveHintLabel = null!;
     private LogSurface _logSurface = null!;
-    private TextBox _logTextBox = null!;
+    private RichTextBox _logTextBox = null!;
     private Label _logEmptyLabel = null!;
     private MessageBanner _banner = null!;
+
+    private FlatButton _openFileButton = null!;
+    private FlatButton _elevateButton = null!;
+    private ToggleSwitch _hideCacheToggle = null!;
+    private ToggleSwitch _groupToggle = null!;
+    private LinkLabel _optionsLink = null!;
+    private Panel _viewerToolbar = null!;
+    private FlatButton _openFolderButton = null!;
+    private FlatButton _openEditorButton = null!;
+    private FlatButton _copyPathButton = null!;
+    private FlatButton _pauseButton = null!;
+    private FlatButton _topButton = null!;
+    private FlatButton _bottomButton = null!;
+    private SearchBox _logSearchBox = null!;
+    private Label _logMatchLabel = null!;
+    private FlatButton _logPrevButton = null!;
+    private FlatButton _logNextButton = null!;
+    private ContextMenuStrip _listMenu = null!;
+    private ContextMenuStrip _textMenu = null!;
 
     private bool _layoutReady;
     private bool _closing;
@@ -109,6 +137,13 @@ public sealed class MainForm : Form
     private string _filter = string.Empty;
     private string? _selectedPath;
     private bool _suppressListEvents;
+    private int _lastEntryRow = -1;
+    private bool _hideCacheLogs = true;
+    private bool _groupByApp = true;
+    private ScanScope _scanScope = ScanScope.Default;
+    private readonly List<LogFileEntry> _externalFiles = new();
+    private readonly HashSet<string> _externalPaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly string? _initialFile;
 
     // Watch state
     private LogTailer? _tailer;
@@ -118,9 +153,31 @@ public sealed class MainForm : Form
     private bool _metaKnown;
     private bool _showingTailOfLargeFile;
     private bool _pendingCarriageReturn;
+    private bool _follow = true;
+    private WatchBadge _watchBadge = WatchBadge.Opening;
 
-    public MainForm()
+    // Search inside the open log
+    private const int MaxStoredMatches = 100_000;
+    private const int MaxHighlightedMatches = 1500;
+    private const int WmSetRedraw = 0x000B;
+    private const int SbTop = 6;
+    private static readonly Color MatchHighlightBack = Color.FromArgb(96, 74, 24);
+    private string _logQuery = string.Empty;
+    private readonly List<int> _logMatches = new();
+    private bool _logMatchesTruncated;
+    private int _logMatchIndex = -1;
+
+    public MainForm(string? initialFile = null)
+        : this(initialFile, cachePath: null)
     {
+    }
+
+    // The tests use this constructor to give the form a temporary cache file
+    // and to start without a scan.
+    internal MainForm(string? initialFile, string? cachePath)
+    {
+        _scanCache = cachePath is null ? new ScanCache() : new ScanCache(cachePath);
+        _initialFile = initialFile;
         Text = "Ultimate Log Viewer";
         BackColor = Theme.Canvas;
         ForeColor = Theme.TextPrimary;
@@ -128,6 +185,7 @@ public sealed class MainForm : Form
         StartPosition = FormStartPosition.CenterScreen;
         KeyPreview = true;
         DoubleBuffered = true;
+        AllowDrop = true;
 
         BuildUi();
         WireEvents();
@@ -169,7 +227,7 @@ public sealed class MainForm : Form
             Accent = true,
             BackColor = Theme.Canvas,
         };
-        _toolTip.SetToolTip(_scanButton, "Search all local drives for .log files again");
+        _toolTip.SetToolTip(_scanButton, "Search the chosen drives for .log files again");
 
         _startupToggle = new ToggleSwitch
         {
@@ -178,7 +236,7 @@ public sealed class MainForm : Form
         };
         _toolTip.SetToolTip(
             _startupToggle,
-            "Search all local drives when the app starts. Turn off to scan only when you press Scan again.");
+            "Search the chosen drives when the app starts. Turn off to scan only when you press Scan again.");
 
         _fullFastScanToggle = new ToggleSwitch
         {
@@ -189,14 +247,27 @@ public sealed class MainForm : Form
         _toolTip.SetToolTip(
             _fullFastScanToggle,
             _isAdministrator
-                ? "Use the NTFS file table for a full fast scan of all local drives. Turn off to use Windows Search and the folder scan."
+                ? "Use the NTFS file table for a full fast scan of the chosen drives. Turn off to use Windows Search and the folder scan."
                 : "Full fast scan needs administrator rights. The app uses Windows Search and the folder scan instead.");
+
+        _elevateButton = new FlatButton
+        {
+            Text = "Run as admin",
+            Accent = false,
+            BackColor = Theme.Canvas,
+            Font = Theme.Ui(8.75f, FontStyle.Bold),
+            Visible = !_isAdministrator,
+        };
+        _toolTip.SetToolTip(
+            _elevateButton,
+            "Restart Ultimate Log Viewer as administrator to use Full fast scan. Windows asks for permission first.");
 
         _headerPanel.Controls.AddRange(new Control[]
         {
             _brandMark,
             _titleLabel,
             _subtitleLabel,
+            _elevateButton,
             _fullFastScanToggle,
             _startupToggle,
             _scanButton,
@@ -209,15 +280,42 @@ public sealed class MainForm : Form
         _countBadge = new PillBadge { BackColor = Theme.Sidebar };
         _countBadge.SetBadge("0 found", false, Theme.TextMuted, Theme.TextSecondary, Theme.SurfaceRaised, Theme.BorderSoft);
 
-        _searchBox = new SearchBox { Font = Theme.Ui(9.5f), BackColor = Theme.Sidebar };
-        _toolTip.SetToolTip(_searchBox, "Filter the list by file name or folder");
+        _searchBox = new SearchBox { Font = Theme.Ui(9f), BackColor = Theme.Sidebar };
+        _toolTip.SetToolTip(_searchBox, "Filter the list by file name or folder (Ctrl+F)");
+
+        _openFileButton = new FlatButton
+        {
+            Text = "Open…",
+            Accent = false,
+            BackColor = Theme.Sidebar,
+            Font = Theme.Ui(9f, FontStyle.Bold),
+        };
+        _toolTip.SetToolTip(_openFileButton, "Open a log file directly (Ctrl+O). You can also drop a file on the window.");
+
+        _hideCacheToggle = new ToggleSwitch
+        {
+            Text = "Hide cache logs",
+            BackColor = Theme.Sidebar,
+            Font = Theme.Ui(8.5f, FontStyle.Bold),
+        };
+        _toolTip.SetToolTip(
+            _hideCacheToggle,
+            "Hide cache logs from browsers, game launchers and web views. Turn off to show them.");
+
+        _groupToggle = new ToggleSwitch
+        {
+            Text = "Group by app",
+            BackColor = Theme.Sidebar,
+            Font = Theme.Ui(8.5f, FontStyle.Bold),
+        };
+        _toolTip.SetToolTip(_groupToggle, "Group the list by app folder. Turn off to show one flat list.");
 
         _logList = new LogListBox();
 
         _listEmpty = new EmptyState { BackColor = Theme.Sidebar, Large = false };
         _listEmpty.SetContent(
             "Looking for log files",
-            "Scanning your local drives. Files appear as they are found.",
+            "Scanning the chosen drives. Files appear as they are found.",
             EmptyIcon.Search);
 
         _pulseBar = new PulseBar { BackColor = Theme.Sidebar };
@@ -242,17 +340,40 @@ public sealed class MainForm : Form
             TabStop = true,
             AccessibleName = "About Ultimate Log Viewer",
         };
-        _toolTip.SetToolTip(_aboutLink, "About Ultimate Log Viewer and donations");
+        _toolTip.SetToolTip(_aboutLink, "About Ultimate Log Viewer, updates and donations");
+
+        _optionsLink = new LinkLabel
+        {
+            Text = "Options",
+            Font = Theme.Ui(8.5f),
+            BackColor = Theme.Sidebar,
+            LinkColor = Theme.TextSecondary,
+            ActiveLinkColor = Theme.AccentLight,
+            VisitedLinkColor = Theme.TextSecondary,
+            DisabledLinkColor = Theme.TextMuted,
+            LinkBehavior = LinkBehavior.HoverUnderline,
+            AutoSize = false,
+            AutoEllipsis = true,
+            UseMnemonic = false,
+            TextAlign = ContentAlignment.MiddleRight,
+            TabStop = true,
+            AccessibleName = "Scan options",
+        };
+        _toolTip.SetToolTip(_optionsLink, "Choose drives to scan, excluded folders and the Explorer Open with entry");
 
         _sidebarPanel.Controls.AddRange(new Control[]
         {
             _listHeadingLabel,
             _countBadge,
             _searchBox,
+            _openFileButton,
+            _hideCacheToggle,
+            _groupToggle,
             _logList,
             _listEmpty,
             _pulseBar,
             _scanStatusLabel,
+            _optionsLink,
             _aboutLink,
         });
 
@@ -271,19 +392,20 @@ public sealed class MainForm : Form
         _liveHintLabel.TextAlign = ContentAlignment.MiddleRight;
 
         _logSurface = new LogSurface();
-        _logTextBox = new TextBox
+        _logTextBox = new RichTextBox
         {
             Multiline = true,
             ReadOnly = true,
             WordWrap = false,
-            ScrollBars = ScrollBars.Both,
+            ScrollBars = RichTextBoxScrollBars.Both,
             BorderStyle = BorderStyle.None,
             BackColor = Theme.LogBackground,
             ForeColor = Theme.LogText,
             Font = Theme.Mono(9.5f),
-            MaxLength = 0,
+            MaxLength = int.MaxValue,
             ShortcutsEnabled = true,
             HideSelection = false,
+            DetectUrls = false,
             TabStop = true,
             AccessibleName = "Log content",
             AccessibleRole = AccessibleRole.Text,
@@ -317,6 +439,39 @@ public sealed class MainForm : Form
             "Choose a file on the left to follow it here. New lines appear automatically every second.",
             EmptyIcon.LogFile);
 
+        _viewerToolbar = new Panel { BackColor = Theme.Canvas };
+
+        _openFolderButton = MakeToolButton("Folder", "Show the selected file in Explorer");
+        _openEditorButton = MakeToolButton("Editor", "Open the selected file in its default editor");
+        _copyPathButton = MakeToolButton("Copy path", "Copy the full file path");
+        _pauseButton = MakeToolButton("Pause", "Pause automatic scrolling. New lines still load.");
+        _topButton = MakeToolButton("Top", "Go to the top of the log and pause automatic scrolling");
+        _bottomButton = MakeToolButton("Bottom", "Go to the newest lines and follow live updates");
+
+        _logSearchBox = new SearchBox { Font = Theme.Ui(9f), BackColor = Theme.Canvas };
+        _logSearchBox.SetPlaceholder("Find in log…", "Find in the open log");
+        _toolTip.SetToolTip(_logSearchBox, "Find text in the open log (Ctrl+Shift+F). Enter = next, Shift+Enter = previous.");
+
+        _logMatchLabel = MakeLabel(string.Empty, Theme.Ui(8.5f), Theme.TextMuted, Theme.Canvas);
+        _logMatchLabel.TextAlign = ContentAlignment.MiddleRight;
+
+        _logPrevButton = MakeToolButton("Prev", "Go to the previous match (Shift+F3)");
+        _logNextButton = MakeToolButton("Next", "Go to the next match (F3)");
+
+        _viewerToolbar.Controls.AddRange(new Control[]
+        {
+            _openFolderButton,
+            _openEditorButton,
+            _copyPathButton,
+            _pauseButton,
+            _topButton,
+            _bottomButton,
+            _logSearchBox,
+            _logMatchLabel,
+            _logPrevButton,
+            _logNextButton,
+        });
+
         _viewerPanel.Controls.AddRange(new Control[]
         {
             _fileTitleLabel,
@@ -324,6 +479,7 @@ public sealed class MainForm : Form
             _fileMetaLabel,
             _liveBadge,
             _liveHintLabel,
+            _viewerToolbar,
             _logSurface,
             _viewerEmpty,
         });
@@ -339,6 +495,19 @@ public sealed class MainForm : Form
 
         _headerBorder.BringToFront();
         _sidebarBorder.BringToFront();
+    }
+
+    private FlatButton MakeToolButton(string text, string tooltip)
+    {
+        var button = new FlatButton
+        {
+            Text = text,
+            Accent = false,
+            BackColor = Theme.Canvas,
+            Font = Theme.Ui(8.75f, FontStyle.Bold),
+        };
+        _toolTip.SetToolTip(button, tooltip);
+        return button;
     }
 
     private static Label MakeLabel(string text, Font font, Color foreground, Color background)
@@ -361,18 +530,118 @@ public sealed class MainForm : Form
         _scanButton.Click += (_, _) => OnScanButtonClick();
         _startupToggle.CheckedChanged += (_, _) => OnStartupToggleChanged();
         _fullFastScanToggle.CheckedChanged += (_, _) => OnFullFastScanToggleChanged();
+        _elevateButton.Click += (_, _) => RestartAsAdministrator();
         _aboutLink.LinkClicked += (_, _) => ShowAboutDialog();
+        _optionsLink.LinkClicked += (_, _) => ShowOptionsDialog();
         _searchBox.QueryChanged += (_, _) => OnFilterChanged();
+        _openFileButton.Click += (_, _) => ShowOpenFileDialog();
+        _hideCacheToggle.CheckedChanged += (_, _) => OnDisplayToggleChanged();
+        _groupToggle.CheckedChanged += (_, _) => OnDisplayToggleChanged();
         _logList.SelectedIndexChanged += LogList_SelectedIndexChanged;
+        _logList.MouseUp += LogList_MouseUp;
+
+        _openFolderButton.Click += (_, _) => OpenSelectedInExplorer();
+        _openEditorButton.Click += (_, _) => OpenSelectedInEditor();
+        _copyPathButton.Click += (_, _) => CopySelectedPath();
+        _pauseButton.Click += (_, _) =>
+        {
+            if (_follow)
+            {
+                SetFollow(false, scrollToBottom: false);
+            }
+            else
+            {
+                SetFollow(true, scrollToBottom: true);
+            }
+        };
+        _topButton.Click += (_, _) =>
+        {
+            SetFollow(false, scrollToBottom: false);
+            ScrollLogToTop();
+        };
+        _bottomButton.Click += (_, _) => SetFollow(true, scrollToBottom: true);
+        _logSearchBox.QueryChanged += (_, _) => OnLogSearchChanged();
+        _logSearchBox.SearchNextRequested += (_, _) => JumpToMatch(1);
+        _logSearchBox.SearchPreviousRequested += (_, _) => JumpToMatch(-1);
+        _logPrevButton.Click += (_, _) => JumpToMatch(-1);
+        _logNextButton.Click += (_, _) => JumpToMatch(1);
+        _logTextBox.MouseUp += LogText_MouseUp;
+
+        BuildMenus();
+        DragEnter += MainForm_DragEnter;
+        DragDrop += MainForm_DragDrop;
+
         _queueTimer.Tick += QueueTimer_Tick;
         _pollTimer.Tick += PollTimer_Tick;
         _queueTimer.Start();
     }
 
+    private void BuildMenus()
+    {
+        _listMenu = DarkMenu.Create();
+        DarkMenu.Add(_listMenu, "Open in Explorer", OpenSelectedInExplorer);
+        DarkMenu.Add(_listMenu, "Open in default editor", OpenSelectedInEditor);
+        DarkMenu.Add(_listMenu, "Copy path", CopySelectedPath);
+
+        _textMenu = DarkMenu.Create();
+        DarkMenu.Add(_textMenu, "Copy", () =>
+        {
+            if (_logTextBox.SelectionLength > 0)
+            {
+                _logTextBox.Copy();
+            }
+        }, () => _logTextBox.SelectionLength > 0);
+        DarkMenu.Add(_textMenu, "Select all", () =>
+        {
+            _logTextBox.Focus();
+            _logTextBox.SelectAll();
+        });
+        DarkMenu.Add(_textMenu, "Find in log…", () => _logSearchBox.SelectAllInput());
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        switch (keyData)
+        {
+            case Keys.Control | Keys.O:
+                ShowOpenFileDialog();
+                return true;
+            case Keys.Control | Keys.F:
+                _searchBox.SelectAllInput();
+                return true;
+            case Keys.Control | Keys.Shift | Keys.F:
+                if (_logSurface.Visible)
+                {
+                    _logSearchBox.SelectAllInput();
+                }
+
+                return true;
+            case Keys.F5:
+                OnScanButtonClick();
+                return true;
+            case Keys.F3:
+                if (_logQuery.Length > 0)
+                {
+                    JumpToMatch(1);
+                }
+
+                return true;
+            case Keys.Shift | Keys.F3:
+                if (_logQuery.Length > 0)
+                {
+                    JumpToMatch(-1);
+                }
+
+                return true;
+        }
+
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
-        ApplyDarkTitleBar();
+        Theme.ApplyDarkTitleBar(Handle);
         ApplyDarkScrollbars();
     }
 
@@ -388,27 +657,6 @@ public sealed class MainForm : Form
         catch
         {
             // Older Windows versions keep the default scrollbar theme.
-        }
-    }
-
-    private void ApplyDarkTitleBar()
-    {
-        try
-        {
-            int enabled = 1;
-            if (DwmSetWindowAttribute(Handle, 20, ref enabled, sizeof(int)) != 0)
-            {
-                DwmSetWindowAttribute(Handle, 19, ref enabled, sizeof(int));
-            }
-
-            int captionColor = 0x0016100B; // COLORREF for the header color #0B1016
-            DwmSetWindowAttribute(Handle, 35, ref captionColor, sizeof(int));
-            int captionText = 0x00F3EDE6; // COLORREF for #E6EDF3
-            DwmSetWindowAttribute(Handle, 36, ref captionText, sizeof(int));
-        }
-        catch
-        {
-            // Older Windows versions keep the standard title bar.
         }
     }
 
@@ -448,6 +696,11 @@ public sealed class MainForm : Form
             UpdateCountBadge();
             UpdateListEmptyState();
         }
+
+        if (_initialFile is not null)
+        {
+            OpenFileFromDisk(_initialFile);
+        }
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
@@ -474,9 +727,13 @@ public sealed class MainForm : Form
         _countBadge.RefreshMetrics();
         _liveBadge.RefreshMetrics();
         _searchBox.RefreshMetrics();
+        _logSearchBox.RefreshMetrics();
+        _hideCacheToggle.RefreshMetrics();
+        _groupToggle.RefreshMetrics();
         _startupToggle.RefreshMetrics();
         _fullFastScanToggle.RefreshMetrics();
         LayoutAll();
+        ApplyFilter(resetScroll: false);
     }
 
     private void ApplyWindowMetrics()
@@ -564,8 +821,21 @@ public sealed class MainForm : Form
             _fullFastScanToggle.Width,
             toggleHeight);
 
+        int controlsLeft = _fullFastScanToggle.Left;
+        if (_elevateButton.Visible)
+        {
+            int elevateWidth = MeasureButtonWidth(_elevateButton, S(24));
+            int elevateHeight = S(34);
+            _elevateButton.SetBounds(
+                controlsLeft - S(14) - elevateWidth,
+                (headerHeight - elevateHeight) / 2,
+                elevateWidth,
+                elevateHeight);
+            controlsLeft = _elevateButton.Left;
+        }
+
         int titleLeft = S(74);
-        int titleRight = _fullFastScanToggle.Left - S(16);
+        int titleRight = controlsLeft - S(16);
         int titleWidth = Math.Max(S(80), titleRight - titleLeft);
         _titleLabel.SetBounds(titleLeft, S(12), titleWidth, S(28));
         _subtitleLabel.SetBounds(titleLeft + 1, S(40), titleWidth, S(20));
@@ -579,18 +849,40 @@ public sealed class MainForm : Form
         _countBadge.RefreshMetrics();
         _countBadge.Location = new Point(Math.Max(S(120), sidebarWidth - S(24) - _countBadge.Width), S(15));
 
-        _searchBox.SetBounds(S(24), S(54), Math.Max(S(100), sidebarWidth - S(48)), S(40));
+        int openWidth = S(76);
+        int openLeft = sidebarWidth - S(24) - openWidth;
+        _searchBox.SetBounds(S(24), S(54), Math.Max(S(80), openLeft - S(8) - S(24)), S(40));
+        _openFileButton.SetBounds(openLeft, S(57), openWidth, S(34));
 
-        int listTop = S(110);
+        _hideCacheToggle.RefreshMetrics();
+        _groupToggle.RefreshMetrics();
+        int toggleTop = S(101);
+        int toggleHeight = S(32);
+        int available = Math.Max(S(80), sidebarWidth - S(48));
+        bool sideBySide = _hideCacheToggle.Width + S(12) + _groupToggle.Width <= available;
+        _hideCacheToggle.SetBounds(S(24), toggleTop, _hideCacheToggle.Width, toggleHeight);
+        if (sideBySide)
+        {
+            _groupToggle.SetBounds(S(24) + _hideCacheToggle.Width + S(12), toggleTop, _groupToggle.Width, toggleHeight);
+            toggleTop += toggleHeight;
+        }
+        else
+        {
+            _groupToggle.SetBounds(S(24), toggleTop + toggleHeight, _groupToggle.Width, toggleHeight);
+            toggleTop += toggleHeight * 2;
+        }
+
+        int listTop = toggleTop + S(10);
         int footerHeight = S(50);
         int listHeight = Math.Max(S(60), height - listTop - footerHeight);
         _logList.SetBounds(0, listTop, sidebarWidth, listHeight);
         _listEmpty.SetBounds(S(8), listTop, Math.Max(S(40), sidebarWidth - S(16)), listHeight);
         _pulseBar.SetBounds(0, Math.Max(0, height - footerHeight), sidebarWidth, S(3));
         int footerTextTop = Math.Max(0, height - footerHeight + S(15));
-        int aboutWidth = S(48);
-        _aboutLink.SetBounds(Math.Max(S(120), sidebarWidth - S(24) - aboutWidth), footerTextTop, aboutWidth, S(21));
-        _scanStatusLabel.SetBounds(S(24), footerTextTop, Math.Max(S(80), _aboutLink.Left - S(8) - S(24)), S(21));
+        int footerRight = sidebarWidth - S(24);
+        _aboutLink.SetBounds(Math.Max(S(120), footerRight - S(42)), footerTextTop, S(42), S(21));
+        _optionsLink.SetBounds(Math.Max(S(60), _aboutLink.Left - S(8) - S(52)), footerTextTop, S(52), S(21));
+        _scanStatusLabel.SetBounds(S(24), footerTextTop, Math.Max(S(40), _optionsLink.Left - S(8) - S(24)), S(21));
     }
 
     private void LayoutViewer()
@@ -604,7 +896,7 @@ public sealed class MainForm : Form
 
         _viewerEmpty.SetBounds(0, 0, width, height);
 
-        int top = S(100);
+        int top = S(98) + LayoutViewerToolbar() + S(2);
         int padding = S(24);
         _logSurface.SetBounds(
             padding,
@@ -613,6 +905,79 @@ public sealed class MainForm : Form
             Math.Max(S(80), height - top - padding));
         LayoutViewerHeader();
         LayoutLogSurface();
+    }
+
+    private static int MeasureTextWidth(string? text, Font font, int horizontalPadding)
+    {
+        Size textSize = TextRenderer.MeasureText(
+            text ?? string.Empty,
+            font,
+            Size.Empty,
+            TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        return textSize.Width + horizontalPadding;
+    }
+
+    private int MeasureButtonWidth(FlatButton button, int horizontalPadding)
+    {
+        return MeasureTextWidth(button.Text, button.Font, horizontalPadding);
+    }
+
+    private int LayoutViewerToolbar()
+    {
+        int width = _viewerPanel.Width;
+        int padding = S(24);
+        int innerWidth = Math.Max(S(100), width - padding * 2);
+        int rowHeight = S(30);
+        int gap = S(6);
+        int rowGap = S(8);
+
+        FlatButton[] leftButtons = { _openFolderButton, _openEditorButton, _copyPathButton, _pauseButton, _topButton, _bottomButton };
+        int[] widths = new int[leftButtons.Length];
+        int leftWidth = 0;
+        for (int i = 0; i < leftButtons.Length; i++)
+        {
+            FlatButton button = leftButtons[i];
+            int buttonWidth = MeasureButtonWidth(button, S(22));
+            if (button == _pauseButton)
+            {
+                buttonWidth = Math.Max(buttonWidth, MeasureTextWidth("Resume", button.Font, S(22)));
+            }
+
+            widths[i] = buttonWidth;
+            leftWidth += buttonWidth + (i > 0 ? gap : 0);
+        }
+
+        int prevWidth = MeasureButtonWidth(_logPrevButton, S(16));
+        int nextWidth = MeasureButtonWidth(_logNextButton, S(16));
+        int labelWidth = S(84);
+        int fixedRight = labelWidth + prevWidth + nextWidth + gap * 3;
+        int searchWidth = S(190);
+        int rightWidth = searchWidth + gap + fixedRight;
+        bool oneRow = leftWidth + S(16) + rightWidth <= innerWidth;
+        int toolbarHeight = oneRow ? rowHeight : rowHeight * 2 + rowGap;
+        _viewerToolbar.SetBounds(padding, S(98), innerWidth, toolbarHeight);
+
+        int x = 0;
+        for (int i = 0; i < leftButtons.Length; i++)
+        {
+            leftButtons[i].SetBounds(x, 0, widths[i], rowHeight);
+            x += widths[i] + gap;
+        }
+
+        int rightX = oneRow ? innerWidth - rightWidth : 0;
+        int rightY = oneRow ? 0 : rowHeight + rowGap;
+        int search = oneRow ? searchWidth : Math.Max(S(120), innerWidth - fixedRight - gap);
+        _logSearchBox.SetBounds(rightX, rightY, search, rowHeight);
+        int rx = rightX + search + gap;
+        _logMatchLabel.SetBounds(rx, rightY, labelWidth, rowHeight);
+        rx += labelWidth + gap;
+        _logPrevButton.SetBounds(rx, rightY, prevWidth, rowHeight);
+        rx += prevWidth + gap;
+        _logNextButton.SetBounds(rx, rightY, nextWidth, rowHeight);
+
+        // The toolbar height plus the gap below it, so the log surface can start after it.
+        _viewerToolbar.Height = toolbarHeight;
+        return toolbarHeight;
     }
 
     private void LayoutViewerHeader()
@@ -677,6 +1042,7 @@ public sealed class MainForm : Form
         _fileMetaLabel.Visible = showFile;
         _liveBadge.Visible = showFile;
         _liveHintLabel.Visible = showFile;
+        _viewerToolbar.Visible = showFile;
         _logSurface.Visible = showFile;
         if (!showFile)
         {
@@ -688,6 +1054,263 @@ public sealed class MainForm : Form
     {
         using var dialog = new AboutDialog();
         dialog.ShowDialog(this);
+    }
+
+    private void ShowOptionsDialog()
+    {
+        using var dialog = new OptionsDialog(_scanScope);
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        ScanScope newScope = ScanScope.Create(dialog.IncludedDrives, dialog.ExcludedFolders);
+        if (_scanScope.SameAs(newScope))
+        {
+            return;
+        }
+
+        _scanScope = newScope;
+        // Drop saved files that the new scope no longer covers.
+        _allLogs.RemoveAll(entry => !_scanScope.AllowsPath(entry.FullPath));
+        RebuildKnownPaths();
+        ApplyFilter(resetScroll: false);
+        // Saved drive markers hold the old scope. Clear them so the next fast
+        // scan reads every drive in full with the new scope.
+        _volumeStates.Clear();
+        PersistCache();
+        StartScan();
+    }
+
+    private void OnDisplayToggleChanged()
+    {
+        _hideCacheLogs = _hideCacheToggle.Checked;
+        _groupByApp = _groupToggle.Checked;
+        ApplyFilter(resetScroll: true);
+        if (_startupLoaded)
+        {
+            PersistCache();
+        }
+    }
+
+    private void RestartAsAdministrator()
+    {
+        if (_isAdministrator)
+        {
+            return;
+        }
+
+        PersistCache();
+        try
+        {
+            var startInfo = new ProcessStartInfo(Application.ExecutablePath)
+            {
+                UseShellExecute = true,
+                Verb = "runas",
+            };
+            if (!string.IsNullOrEmpty(_selectedPath) && File.Exists(_selectedPath))
+            {
+                startInfo.Arguments = "\"" + _selectedPath + "\"";
+            }
+
+            Process? process = Process.Start(startInfo);
+            if (process is not null)
+            {
+                Close();
+            }
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            // The user declined the administrator prompt. The app keeps running.
+        }
+        catch
+        {
+            // If the elevated copy cannot start, the app keeps running as before.
+        }
+    }
+
+    private LogFileEntry? GetSelectedEntry()
+    {
+        if (_selectedPath is null)
+        {
+            return null;
+        }
+
+        foreach (LogFileEntry entry in BuildDisplayEntries())
+        {
+            if (string.Equals(entry.FullPath, _selectedPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return entry;
+            }
+        }
+
+        return _logList.SelectedItem as LogFileEntry;
+    }
+
+    private void OpenSelectedInExplorer()
+    {
+        if (GetSelectedEntry() is { } entry)
+        {
+            ShellIntegration.RevealInExplorer(entry.FullPath);
+        }
+    }
+
+    private void OpenSelectedInEditor()
+    {
+        if (GetSelectedEntry() is { } entry)
+        {
+            ShellIntegration.OpenInDefaultEditor(entry.FullPath);
+        }
+    }
+
+    private void CopySelectedPath()
+    {
+        if (GetSelectedEntry() is { } entry)
+        {
+            try
+            {
+                Clipboard.SetText(entry.FullPath);
+            }
+            catch
+            {
+                // The clipboard can be busy for a moment. The path stays visible.
+            }
+        }
+    }
+
+    private void LogList_MouseUp(object? sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Right)
+        {
+            return;
+        }
+
+        int index = _logList.IndexFromPoint(e.Location);
+        if (index < 0 || index >= _logList.Items.Count || _logList.Items[index] is not LogFileEntry)
+        {
+            return;
+        }
+
+        if (_logList.SelectedIndex != index)
+        {
+            _logList.SelectedIndex = index;
+        }
+
+        _listMenu.Show(_logList, e.Location);
+    }
+
+    private void LogText_MouseUp(object? sender, MouseEventArgs e)
+    {
+        if (e.Button == MouseButtons.Right)
+        {
+            _logTextBox.Focus();
+            _textMenu.Show(_logTextBox, e.Location);
+        }
+    }
+
+    private void ShowOpenFileDialog()
+    {
+        using var dialog = new OpenFileDialog
+        {
+            Title = "Open a log file",
+            Filter = "Log files (*.log)|*.log|Text files (*.txt)|*.txt|All files (*.*)|*.*",
+            CheckFileExists = true,
+            Multiselect = false,
+        };
+        if (dialog.ShowDialog(this) == DialogResult.OK)
+        {
+            OpenFileFromDisk(dialog.FileName);
+        }
+    }
+
+    private void OpenFileFromDisk(string path)
+    {
+        string full;
+        try
+        {
+            full = Path.GetFullPath(path);
+        }
+        catch
+        {
+            return;
+        }
+
+        try
+        {
+            if (!File.Exists(full))
+            {
+                return;
+            }
+
+            var info = new FileInfo(full);
+            var entry = new LogFileEntry(
+                info.FullName,
+                info.Name,
+                info.DirectoryName ?? string.Empty,
+                info.Length,
+                info.LastWriteTimeUtc);
+
+            LogFileEntry? existing = null;
+            foreach (LogFileEntry candidate in BuildDisplayEntries())
+            {
+                if (string.Equals(candidate.FullPath, entry.FullPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    existing = candidate;
+                    break;
+                }
+            }
+
+            if (existing is null)
+            {
+                _externalFiles.RemoveAll(item => string.Equals(item.FullPath, entry.FullPath, StringComparison.OrdinalIgnoreCase));
+                _externalFiles.Add(entry);
+                existing = entry;
+            }
+
+            // A file the user opens directly must stay visible, even if the
+            // noise filter would hide it.
+            _externalPaths.Add(existing.FullPath);
+            _selectedPath = existing.FullPath;
+            ApplyFilter(resetScroll: false);
+            int row = FindRowForPath(existing.FullPath);
+            if (row >= 0)
+            {
+                // ApplyFilter selects the row without events, so start the
+                // viewer here. A click in the list starts it from the event.
+                _suppressListEvents = true;
+                try
+                {
+                    _logList.SelectedIndex = row;
+                    _lastEntryRow = row;
+                }
+                finally
+                {
+                    _suppressListEvents = false;
+                }
+            }
+
+            BeginWatch(existing);
+        }
+        catch
+        {
+            // A file that cannot be read is ignored. The current view stays.
+        }
+    }
+
+    private void MainForm_DragEnter(object? sender, DragEventArgs e)
+    {
+        if (e.Data?.GetDataPresent(DataFormats.FileDrop) == true)
+        {
+            e.Effect = DragDropEffects.Copy;
+        }
+    }
+
+    private void MainForm_DragDrop(object? sender, DragEventArgs e)
+    {
+        if (e.Data?.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
+        {
+            OpenFileFromDisk(files[0]);
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -737,6 +1360,7 @@ public sealed class MainForm : Form
 
         CancellationToken token = _scanCts.Token;
         bool useNtfsFileTable = _fullFastScan && _isAdministrator;
+        ScanScope scope = _scanScope;
 
         // Data of the last full fast scan lets the scanner skip drives that were
         // not changed since. The lists are copied so the running scan works on a
@@ -749,13 +1373,14 @@ public sealed class MainForm : Form
                 _allLogs.ToArray());
         }
 
-        _ = RunScanAsync(scanId, useNtfsFileTable, fastScanCache, token);
+        _ = RunScanAsync(scanId, useNtfsFileTable, fastScanCache, scope, token);
     }
 
     private async Task RunScanAsync(
         int scanId,
         bool useNtfsFileTable,
         FastScanCache? fastScanCache,
+        ScanScope scope,
         CancellationToken cancellationToken)
     {
         try
@@ -776,6 +1401,7 @@ public sealed class MainForm : Form
                 },
                 useNtfsFileTable,
                 fastScanCache,
+                scope,
                 cancellationToken).ConfigureAwait(false);
 
             _scanEvents.Enqueue(new ScanEvent(
@@ -854,7 +1480,9 @@ public sealed class MainForm : Form
                     {
                         _allLogs.Add(entry);
                         newRow = true;
-                        if (MatchesFilter(entry))
+                        // While a grouped list is building, rows are added when the
+                        // scan completes so group headers stay correct.
+                        if (!_groupByApp && MatchesFilter(entry))
                         {
                             if (!updatingList)
                             {
@@ -932,6 +1560,14 @@ public sealed class MainForm : Form
             ScanCache.Sort(_scanResults);
             _allLogs.Clear();
             _allLogs.AddRange(_scanResults);
+            _volumeStates.Clear();
+            if (scanEvent.Volumes is not null)
+            {
+                foreach (KeyValuePair<string, VolumeScanKey> volume in scanEvent.Volumes)
+                {
+                    _volumeStates[volume.Key] = volume.Value;
+                }
+            }
         }
         else
         {
@@ -941,18 +1577,6 @@ public sealed class MainForm : Form
             {
                 // A stopped or failed first scan keeps what was found so far.
                 ScanCache.Sort(_allLogs);
-            }
-        }
-
-        if (scanEvent.DoneReason == ScanDoneReason.Completed)
-        {
-            _volumeStates.Clear();
-            if (scanEvent.Volumes is not null)
-            {
-                foreach (KeyValuePair<string, VolumeScanKey> volume in scanEvent.Volumes)
-                {
-                    _volumeStates[volume.Key] = volume.Value;
-                }
             }
         }
 
@@ -971,6 +1595,8 @@ public sealed class MainForm : Form
         if (cache is null)
         {
             _startupToggle.SetCheckedSilently(_scanOnStartup);
+            _hideCacheToggle.SetCheckedSilently(_hideCacheLogs);
+            _groupToggle.SetCheckedSilently(_groupByApp);
             ApplyFullFastScanSetting();
             return;
         }
@@ -981,13 +1607,18 @@ public sealed class MainForm : Form
         _scanOnStartup = cache.ScanOnStartup;
         _startupToggle.SetCheckedSilently(_scanOnStartup);
         _fullFastScan = cache.FullFastScan;
+        _hideCacheLogs = cache.HideCacheLogs;
+        _groupByApp = cache.GroupByApp;
+        _hideCacheToggle.SetCheckedSilently(_hideCacheLogs);
+        _groupToggle.SetCheckedSilently(_groupByApp);
+        _scanScope = ScanScope.Create(cache.IncludedDrives, cache.ExcludedFolders);
         ApplyFullFastScanSetting();
 
         _allLogs.Clear();
         _knownPaths.Clear();
         foreach (LogFileEntry entry in cache.Entries)
         {
-            if (_knownPaths.Add(entry.FullPath))
+            if (_scanScope.AllowsPath(entry.FullPath) && _knownPaths.Add(entry.FullPath))
             {
                 _allLogs.Add(entry);
             }
@@ -1031,7 +1662,7 @@ public sealed class MainForm : Form
 
     private void PersistCache()
     {
-        DateTime? savedAt = _scanCache.Save(_allLogs, _scanOnStartup, _fullFastScan, _volumeStates);
+        DateTime? savedAt = _scanCache.Save(_allLogs, _scanOnStartup, _fullFastScan, _volumeStates, _hideCacheLogs, _groupByApp, _scanScope);
         if (savedAt.HasValue)
         {
             _cacheSavedAtUtc = savedAt.Value;
@@ -1176,13 +1807,55 @@ public sealed class MainForm : Form
 
     private bool MatchesFilter(LogFileEntry entry)
     {
-        if (_filter.Length == 0)
+        if (_filter.Length > 0 &&
+            !entry.FileName.Contains(_filter, StringComparison.OrdinalIgnoreCase) &&
+            !entry.FolderPath.Contains(_filter, StringComparison.OrdinalIgnoreCase))
         {
-            return true;
+            return false;
         }
 
-        return entry.FileName.Contains(_filter, StringComparison.OrdinalIgnoreCase)
-            || entry.FolderPath.Contains(_filter, StringComparison.OrdinalIgnoreCase);
+        // Files the user opened directly stay visible even if they look like cache logs.
+        if (_hideCacheLogs && !_externalPaths.Contains(entry.FullPath) && LogNoise.IsNoise(entry))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private List<LogFileEntry> BuildDisplayEntries()
+    {
+        if (_externalFiles.Count == 0)
+        {
+            return _allLogs;
+        }
+
+        var merged = new List<LogFileEntry>(_allLogs.Count + _externalFiles.Count);
+        merged.AddRange(_allLogs);
+        foreach (LogFileEntry entry in _externalFiles)
+        {
+            if (!_knownPaths.Contains(entry.FullPath))
+            {
+                merged.Add(entry);
+            }
+        }
+
+        ScanCache.Sort(merged);
+        return merged;
+    }
+
+    private int FindRowForPath(string path)
+    {
+        for (int i = 0; i < _logList.Items.Count; i++)
+        {
+            if (_logList.Items[i] is LogFileEntry entry &&
+                string.Equals(entry.FullPath, path, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return -1;
     }
 
     private void OnFilterChanged()
@@ -1195,37 +1868,68 @@ public sealed class MainForm : Form
     {
         int oldTop = resetScroll ? 0 : _logList.TopIndex;
 
+        List<LogFileEntry> source = BuildDisplayEntries();
         _visibleLogs.Clear();
         _logList.BeginUpdate();
         _suppressListEvents = true;
         try
         {
             _logList.Items.Clear();
-            foreach (LogFileEntry entry in _allLogs)
+            _lastEntryRow = -1;
+
+            var shown = new List<LogFileEntry>();
+            foreach (LogFileEntry entry in source)
             {
                 if (MatchesFilter(entry))
                 {
-                    _visibleLogs.Add(entry);
+                    shown.Add(entry);
+                }
+            }
+
+            _visibleLogs.AddRange(shown);
+
+            if (_groupByApp && shown.Count > 0)
+            {
+                // Groups follow the newest file of each app. Files inside a
+                // group stay in newest-first order.
+                var groups = new Dictionary<string, List<LogFileEntry>>(StringComparer.OrdinalIgnoreCase);
+                var order = new List<string>();
+                foreach (LogFileEntry entry in shown)
+                {
+                    string group = AppGroup.GetGroupName(entry.FolderPath);
+                    if (!groups.TryGetValue(group, out List<LogFileEntry>? list))
+                    {
+                        list = new List<LogFileEntry>();
+                        groups[group] = list;
+                        order.Add(group);
+                    }
+
+                    list.Add(entry);
+                }
+
+                foreach (string group in order)
+                {
+                    List<LogFileEntry> list = groups[group];
+                    _logList.Items.Add(new LogGroupHeader(group, list.Count));
+                    foreach (LogFileEntry entry in list)
+                    {
+                        _logList.Items.Add(entry);
+                    }
+                }
+            }
+            else
+            {
+                foreach (LogFileEntry entry in shown)
+                {
                     _logList.Items.Add(entry);
                 }
             }
 
-            int selectedIndex = -1;
-            if (_selectedPath is not null)
-            {
-                for (int i = 0; i < _visibleLogs.Count; i++)
-                {
-                    if (string.Equals(_visibleLogs[i].FullPath, _selectedPath, StringComparison.OrdinalIgnoreCase))
-                    {
-                        selectedIndex = i;
-                        break;
-                    }
-                }
-            }
-
+            int selectedIndex = _selectedPath is null ? -1 : FindRowForPath(_selectedPath);
             if (selectedIndex >= 0)
             {
                 _logList.SelectedIndex = selectedIndex;
+                _lastEntryRow = selectedIndex;
             }
 
             if (_logList.Items.Count > 0)
@@ -1252,16 +1956,7 @@ public sealed class MainForm : Form
             return;
         }
 
-        int index = -1;
-        for (int i = 0; i < _visibleLogs.Count; i++)
-        {
-            if (string.Equals(_visibleLogs[i].FullPath, _selectedPath, StringComparison.OrdinalIgnoreCase))
-            {
-                index = i;
-                break;
-            }
-        }
-
+        int index = FindRowForPath(_selectedPath);
         if (index < 0 || _logList.SelectedIndex == index)
         {
             return;
@@ -1271,6 +1966,7 @@ public sealed class MainForm : Form
         try
         {
             _logList.SelectedIndex = index;
+            _lastEntryRow = index;
         }
         finally
         {
@@ -1292,36 +1988,44 @@ public sealed class MainForm : Form
             {
                 _listEmpty.SetContent(
                     "No matching files yet",
-                    "Still scanning your local drives. Files that match the filter appear here.",
+                    "Still scanning the chosen drives. Files that match the filter appear here.",
                     EmptyIcon.Search);
             }
             else
             {
                 _listEmpty.SetContent(
                     "Looking for log files",
-                    "Scanning your local drives. Files appear as they are found.",
+                    "Scanning the chosen drives. Files appear as they are found.",
                     EmptyIcon.Search);
             }
         }
-        else if (_allLogs.Count > 0 && _filter.Length > 0)
+        else if (BuildDisplayEntries().Count > 0 && _filter.Length > 0)
         {
             _listEmpty.SetContent(
                 "No matching files",
                 "Try a different file name or folder.",
                 EmptyIcon.Search);
         }
+        else if (BuildDisplayEntries().Count > 0 && _hideCacheLogs)
+        {
+            _listEmpty.SetContent(
+                "Cache logs are hidden",
+                "Your log files are cache logs from browsers, launchers or web views. Turn off Hide cache logs to show them.",
+                EmptyIcon.LogFile,
+                mutedIcon: true);
+        }
         else if (!_hasCache)
         {
             _listEmpty.SetContent(
                 "No scan yet",
-                "Press Scan again to search your local drives for .log files.",
+                "Press Scan again to search the chosen drives for .log files.",
                 EmptyIcon.Search);
         }
         else
         {
             _listEmpty.SetContent(
                 "No log files found",
-                "No .log files were found on your local drives.",
+                "No .log files were found on the chosen drives.",
                 EmptyIcon.LogFile,
                 mutedIcon: true);
         }
@@ -1332,14 +2036,14 @@ public sealed class MainForm : Form
 
     private void UpdateCountBadge()
     {
-        int total = _allLogs.Count;
+        int total = BuildDisplayEntries().Count;
         int shown = _visibleLogs.Count;
         string text;
         if (_isScanning)
         {
             text = $"{FormatCount(_scanResults.Count)} found";
         }
-        else if (_filter.Length > 0)
+        else if (_filter.Length > 0 || (_hideCacheLogs && shown != total))
         {
             text = $"{FormatCount(shown)} of {FormatCount(total)}";
         }
@@ -1359,9 +2063,62 @@ public sealed class MainForm : Form
             return;
         }
 
-        if (_logList.SelectedItem is LogFileEntry entry)
+        int index = _logList.SelectedIndex;
+        if (index < 0 || index >= _logList.Items.Count)
         {
+            return;
+        }
+
+        if (_logList.Items[index] is LogFileEntry entry)
+        {
+            _lastEntryRow = index;
             BeginWatch(entry);
+            return;
+        }
+
+        if (_logList.Items[index] is not LogGroupHeader)
+        {
+            return;
+        }
+
+        // Arrow keys can land on a group header. Move on to the nearest file row.
+        int step = index >= _lastEntryRow ? 1 : -1;
+        int target = -1;
+        for (int i = index + step; i >= 0 && i < _logList.Items.Count; i += step)
+        {
+            if (_logList.Items[i] is LogFileEntry)
+            {
+                target = i;
+                break;
+            }
+        }
+
+        if (target < 0)
+        {
+            for (int i = index - step; i >= 0 && i < _logList.Items.Count; i -= step)
+            {
+                if (_logList.Items[i] is LogFileEntry)
+                {
+                    target = i;
+                    break;
+                }
+            }
+        }
+
+        if (target >= 0 && _logList.Items[target] is LogFileEntry next)
+        {
+            _suppressListEvents = true;
+            try
+            {
+                _logList.SelectedIndex = target;
+                _lastEntryRow = target;
+            }
+            finally
+            {
+                _suppressListEvents = false;
+            }
+
+            BeginWatch(next);
         }
     }
 
@@ -1386,17 +2143,28 @@ public sealed class MainForm : Form
         _metaKnown = false;
         _showingTailOfLargeFile = false;
         _pendingCarriageReturn = false;
+        _follow = true;
+        UpdateFollowButton();
+        _logMatches.Clear();
+        _logMatchIndex = -1;
+        _logMatchesTruncated = false;
+        UpdateLogMatchLabel();
 
         HideBanner();
         _logTextBox.Text = string.Empty;
-        _logTextBox.SelectionLength = 0;
+        _logTextBox.SelectAll();
+        _logTextBox.SelectionColor = Theme.LogText;
+        _logTextBox.SelectionBackColor = Theme.LogBackground;
+        _logTextBox.Select(0, 0);
         _logEmptyLabel.Text = "Opening file…";
         _fileTitleLabel.Text = entry.FileName;
         _filePathLabel.Text = entry.FullPath;
         _fileMetaLabel.Text = "Opening file…";
         _toolTip.SetToolTip(_fileTitleLabel, entry.FullPath);
         _toolTip.SetToolTip(_filePathLabel, entry.FullPath);
-        SetBadge("OPENING", Theme.Accent, Color.FromArgb(15, 42, 59), Color.FromArgb(28, 71, 95));
+        _toolTip.SetToolTip(_openFolderButton, "Show " + entry.FileName + " in Explorer");
+        _toolTip.SetToolTip(_openEditorButton, "Open " + entry.FileName + " in its default editor");
+        SetWatchBadge(WatchBadge.Opening);
 
         ShowViewer(true);
         LayoutAll();
@@ -1481,7 +2249,7 @@ public sealed class MainForm : Form
             case TailChangeKind.Reloaded:
                 HideBanner();
                 ResetLogText(change.Text, change.StartsMidFile, change.FileLength, change.LastWriteTimeUtc);
-                SetLiveBadge();
+                SetWatchBadge(WatchBadge.Live);
                 break;
 
             case TailChangeKind.Appended:
@@ -1493,12 +2261,12 @@ public sealed class MainForm : Form
                     _fileMetaLabel.Text = BuildMeta(change.FileLength, change.LastWriteTimeUtc, _showingTailOfLargeFile);
                 }
 
-                SetLiveBadge();
+                SetWatchBadge(WatchBadge.Live);
                 break;
 
             case TailChangeKind.Missing:
                 ShowBanner(change.Message ?? "File not found or was moved. Waiting for it to come back…", isError: false);
-                SetWaitingBadge();
+                SetWatchBadge(WatchBadge.Waiting);
                 if (!_metaKnown)
                 {
                     _fileMetaLabel.Text = isInitialOpen ? "Waiting for the file to return…" : _fileMetaLabel.Text;
@@ -1508,7 +2276,7 @@ public sealed class MainForm : Form
 
             case TailChangeKind.Error:
                 ShowBanner(change.Message ?? "Cannot read the file. Retrying every second…", isError: true);
-                SetUnavailableBadge();
+                SetWatchBadge(WatchBadge.Unavailable);
                 if (!_metaKnown)
                 {
                     _fileMetaLabel.Text = isInitialOpen ? "Cannot read the file. Retrying…" : _fileMetaLabel.Text;
@@ -1538,8 +2306,26 @@ public sealed class MainForm : Form
         _metaKnown = true;
         _fileMetaLabel.Text = BuildMeta(fileLength, lastWriteUtc, startsMidFile);
         _logEmptyLabel.Text = "This log file is empty.\r\nNew lines will appear here as they are written.";
+
+        RefreshLogMatches(resetIndex: true);
+        if (_logQuery.Length > 0 && _logMatches.Count > 0)
+        {
+            // A search is active: show the first match and pause following.
+            SetFollow(false, scrollToBottom: false);
+            FormatLogText();
+            SelectActiveMatch();
+        }
+        else
+        {
+            FormatLogText();
+            if (_follow)
+            {
+                ScrollLogToBottom();
+            }
+        }
+
+        UpdateLogMatchLabel();
         UpdateEmptyLabelVisibility();
-        ScrollLogToBottom();
     }
 
     private void AppendLogText(string raw)
@@ -1556,21 +2342,33 @@ public sealed class MainForm : Form
         }
 
         bool atBottom = IsLogAtBottom();
-        int firstVisible = atBottom ? 0 : GetFirstVisibleLine();
+        bool stickToBottom = atBottom && _follow;
+        int firstVisible = stickToBottom ? 0 : GetFirstVisibleLine();
+        int oldLength = _logTextBox.TextLength;
 
         _logTextBox.AppendText(text);
 
         if (_logTextBox.TextLength > MaxTextChars)
         {
-            TrimLogText(atBottom, firstVisible);
-        }
-        else if (atBottom)
-        {
-            ScrollLogToBottom();
+            TrimLogText(stickToBottom, firstVisible);
         }
         else
         {
-            RestoreFirstVisibleLine(firstVisible);
+            if (_logQuery.Length > 0)
+            {
+                RefreshLogMatches(resetIndex: false);
+                UpdateLogMatchLabel();
+            }
+
+            StyleLogRange(oldLength, _logTextBox.TextLength);
+            if (stickToBottom)
+            {
+                ScrollLogToBottom();
+            }
+            else
+            {
+                RestoreFirstVisibleLine(firstVisible);
+            }
         }
 
         UpdateEmptyLabelVisibility();
@@ -1600,13 +2398,19 @@ public sealed class MainForm : Form
         _logTextBox.Text = text.Substring(cut);
         _logTextBox.SelectionLength = 0;
 
-        if (atBottom)
+        bool scrollToBottom = atBottom && _follow;
+        int target = Math.Max(0, firstVisibleBeforeTrim - removedLines);
+
+        RefreshLogMatches(resetIndex: true);
+        UpdateLogMatchLabel();
+        FormatLogText();
+
+        if (scrollToBottom)
         {
             ScrollLogToBottom();
         }
         else
         {
-            int target = Math.Max(0, firstVisibleBeforeTrim - removedLines);
             RestoreFirstVisibleLine(target);
         }
     }
@@ -1699,19 +2503,67 @@ public sealed class MainForm : Form
         _logEmptyLabel.Visible = _logSurface.Visible && _logTextBox.TextLength == 0 && !_banner.Visible;
     }
 
-    private void SetLiveBadge()
+    private void SetWatchBadge(WatchBadge badge)
     {
-        SetBadge("LIVE", Theme.Success, Color.FromArgb(15, 43, 36), Color.FromArgb(27, 74, 60));
+        _watchBadge = badge;
+        UpdateWatchBadge();
     }
 
-    private void SetWaitingBadge()
+    private void UpdateWatchBadge()
     {
-        SetBadge("WAITING", Theme.Warning, Color.FromArgb(45, 38, 20), Color.FromArgb(74, 60, 27));
+        WatchBadge shown = _watchBadge == WatchBadge.Live && !_follow ? WatchBadge.Paused : _watchBadge;
+        switch (shown)
+        {
+            case WatchBadge.Paused:
+                SetBadge("PAUSED", Theme.Warning, Color.FromArgb(45, 38, 20), Color.FromArgb(74, 60, 27));
+                _liveHintLabel.Text = "Automatic scrolling is off";
+                break;
+            case WatchBadge.Live:
+                SetBadge("LIVE", Theme.Success, Color.FromArgb(15, 43, 36), Color.FromArgb(27, 74, 60));
+                _liveHintLabel.Text = "Updates every second";
+                break;
+            case WatchBadge.Waiting:
+                SetBadge("WAITING", Theme.Warning, Color.FromArgb(45, 38, 20), Color.FromArgb(74, 60, 27));
+                _liveHintLabel.Text = "Updates every second";
+                break;
+            case WatchBadge.Unavailable:
+                SetBadge("UNAVAILABLE", Theme.Danger, Color.FromArgb(45, 24, 26), Color.FromArgb(74, 38, 41));
+                _liveHintLabel.Text = "Updates every second";
+                break;
+            default:
+                SetBadge("OPENING", Theme.Accent, Color.FromArgb(15, 42, 59), Color.FromArgb(28, 71, 95));
+                _liveHintLabel.Text = "Updates every second";
+                break;
+        }
     }
 
-    private void SetUnavailableBadge()
+    private void SetFollow(bool follow, bool scrollToBottom)
     {
-        SetBadge("UNAVAILABLE", Theme.Danger, Color.FromArgb(45, 24, 26), Color.FromArgb(74, 38, 41));
+        if (_follow != follow)
+        {
+            _follow = follow;
+            UpdateFollowButton();
+            UpdateWatchBadge();
+        }
+
+        if (scrollToBottom)
+        {
+            ScrollLogToBottom();
+        }
+    }
+
+    private void UpdateFollowButton()
+    {
+        string text = _follow ? "Pause" : "Resume";
+        if (_pauseButton.Text != text)
+        {
+            _pauseButton.Text = text;
+            _pauseButton.Invalidate();
+        }
+
+        _toolTip.SetToolTip(
+            _pauseButton,
+            _follow ? "Pause automatic scrolling. New lines still load." : "Follow the file again and show the newest lines.");
     }
 
     private void SetBadge(string text, Color color, Color fill, Color border)
@@ -1778,6 +2630,368 @@ public sealed class MainForm : Form
     }
 
     // ---------------------------------------------------------------------
+    // Log colors and search inside the open log
+    // ---------------------------------------------------------------------
+
+    private void OnLogSearchChanged()
+    {
+        string query = _logSearchBox.Query.Trim();
+        if (string.Equals(query, _logQuery, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _logQuery = query;
+        RefreshLogMatches(resetIndex: true);
+        if (_logQuery.Length > 0 && _logMatches.Count > 0)
+        {
+            // Jumping to a match pauses following so the match stays in view
+            // while the file keeps growing.
+            SetFollow(false, scrollToBottom: false);
+            FormatLogText();
+            SelectActiveMatch();
+        }
+        else
+        {
+            FormatLogText();
+        }
+
+        UpdateLogMatchLabel();
+    }
+
+    private void RefreshLogMatches(bool resetIndex)
+    {
+        _logMatches.Clear();
+        _logMatchesTruncated = false;
+        if (_logQuery.Length > 0 && _logTextBox.TextLength > 0)
+        {
+            (List<int> offsets, bool truncated) = LogFormat.FindMatches(_logTextBox.Text, _logQuery, MaxStoredMatches);
+            _logMatches.AddRange(offsets);
+            _logMatchesTruncated = truncated;
+        }
+
+        if (resetIndex)
+        {
+            _logMatchIndex = _logMatches.Count > 0 ? 0 : -1;
+        }
+        else if (_logMatches.Count == 0)
+        {
+            _logMatchIndex = -1;
+        }
+        else if (_logMatchIndex >= _logMatches.Count)
+        {
+            _logMatchIndex = _logMatches.Count - 1;
+        }
+    }
+
+    private void UpdateLogMatchLabel()
+    {
+        string text;
+        if (_logQuery.Length == 0)
+        {
+            text = string.Empty;
+        }
+        else if (_logMatches.Count == 0)
+        {
+            text = "No matches";
+        }
+        else
+        {
+            string total = _logMatches.Count.ToString("N0", CultureInfo.InvariantCulture) + (_logMatchesTruncated ? "+" : string.Empty);
+            text = _logMatchIndex >= 0
+                ? $"{(_logMatchIndex + 1).ToString("N0", CultureInfo.InvariantCulture)} / {total}"
+                : total;
+        }
+
+        if (_logMatchLabel.Text != text)
+        {
+            _logMatchLabel.Text = text;
+        }
+    }
+
+    private void JumpToMatch(int direction)
+    {
+        if (_logMatches.Count == 0 || _logQuery.Length == 0)
+        {
+            return;
+        }
+
+        int count = _logMatches.Count;
+        int next = _logMatchIndex < 0
+            ? (direction >= 0 ? 0 : count - 1)
+            : ((_logMatchIndex + direction) % count + count) % count;
+        int old = _logMatchIndex;
+        _logMatchIndex = next;
+        SetFollow(false, scrollToBottom: false);
+
+        SetLogRedraw(false);
+        try
+        {
+            if (old >= 0)
+            {
+                PaintMatch(old, active: false);
+            }
+
+            PaintMatch(next, active: true);
+            SelectActiveMatch();
+        }
+        finally
+        {
+            SetLogRedraw(true);
+        }
+
+        UpdateLogMatchLabel();
+    }
+
+    private void SelectActiveMatch()
+    {
+        if (_logMatchIndex < 0 || _logMatchIndex >= _logMatches.Count || _logQuery.Length == 0)
+        {
+            return;
+        }
+
+        int offset = _logMatches[_logMatchIndex];
+        if (offset < 0 || offset + _logQuery.Length > _logTextBox.TextLength)
+        {
+            return;
+        }
+
+        _logTextBox.Select(offset, _logQuery.Length);
+        _logTextBox.ScrollToCaret();
+    }
+
+    private void SetLogRedraw(bool enabled)
+    {
+        if (_logTextBox.IsHandleCreated)
+        {
+            SendMessage(_logTextBox.Handle, WmSetRedraw, enabled ? new IntPtr(1) : IntPtr.Zero, IntPtr.Zero);
+            if (enabled)
+            {
+                _logTextBox.Invalidate();
+            }
+        }
+    }
+
+    // Rewrites the colors of the whole log. Level colors and search highlights
+    // are applied again. The view stays on the same line, or at the bottom when
+    // it was at the bottom.
+    private void FormatLogText()
+    {
+        int firstVisible = GetFirstVisibleLine();
+        bool atBottom = IsLogAtBottom();
+        SetLogRedraw(false);
+        try
+        {
+            string text = _logTextBox.Text;
+            _logTextBox.SelectAll();
+            _logTextBox.SelectionColor = Theme.LogText;
+            _logTextBox.SelectionBackColor = Theme.LogBackground;
+            ApplyLineColors(text, 0, text.Length);
+            ApplyMatchHighlights(0, text.Length);
+            _logTextBox.Select(text.Length, 0);
+        }
+        finally
+        {
+            SetLogRedraw(true);
+        }
+
+        if (atBottom)
+        {
+            ScrollLogToBottom();
+        }
+        else
+        {
+            RestoreFirstVisibleLine(firstVisible);
+        }
+    }
+
+    // Colors and highlights only the added text. The first line of the range is
+    // colored as a whole, because a new chunk can continue a line.
+    private void StyleLogRange(int rangeStart, int rangeEnd)
+    {
+        string text = _logTextBox.Text;
+        int length = text.Length;
+        int lineStart = Math.Clamp(rangeStart, 0, length);
+        if (length == 0 || lineStart >= length)
+        {
+            return;
+        }
+
+        if (lineStart > 0)
+        {
+            int newline = text.LastIndexOf('\n', lineStart - 1);
+            lineStart = newline + 1;
+        }
+
+        rangeEnd = Math.Min(rangeEnd, length);
+        if (rangeEnd <= lineStart)
+        {
+            return;
+        }
+
+        bool atBottom = IsLogAtBottom();
+        int firstVisible = atBottom ? 0 : GetFirstVisibleLine();
+
+        SetLogRedraw(false);
+        try
+        {
+            _logTextBox.Select(lineStart, rangeEnd - lineStart);
+            _logTextBox.SelectionColor = Theme.LogText;
+            _logTextBox.SelectionBackColor = Theme.LogBackground;
+            ApplyLineColors(text, lineStart, rangeEnd);
+            ApplyMatchHighlights(lineStart, rangeEnd);
+            _logTextBox.Select(length, 0);
+        }
+        finally
+        {
+            SetLogRedraw(true);
+        }
+
+        if (atBottom)
+        {
+            ScrollLogToBottom();
+        }
+        else
+        {
+            RestoreFirstVisibleLine(firstVisible);
+        }
+    }
+
+    private void ApplyLineColors(string text, int rangeStart, int rangeEnd)
+    {
+        int length = text.Length;
+        rangeStart = Math.Clamp(rangeStart, 0, length);
+        rangeEnd = Math.Clamp(rangeEnd, 0, length);
+        int position = rangeStart;
+        while (position < rangeEnd)
+        {
+            int lineEnd = text.IndexOf('\n', position);
+            int contentEnd = lineEnd < 0 ? length : lineEnd;
+            int next = lineEnd < 0 ? length : lineEnd + 1;
+            int end = Math.Min(contentEnd, rangeEnd);
+            if (end > position)
+            {
+                int contentLength = end - position;
+                if (contentLength > 0 && text[end - 1] == '\r')
+                {
+                    contentLength--;
+                }
+
+                if (contentLength > 0)
+                {
+                    LogLineTone tone = LogFormat.ClassifyLine(text.AsSpan(position, contentLength));
+                    if (tone != LogLineTone.Normal)
+                    {
+                        _logTextBox.Select(position, contentLength);
+                        _logTextBox.SelectionColor = tone == LogLineTone.Error ? Theme.Danger : Theme.Warning;
+                    }
+                }
+            }
+
+            if (next <= position)
+            {
+                break;
+            }
+
+            position = next;
+        }
+    }
+
+    private void ApplyMatchHighlights(int rangeStart, int rangeEnd)
+    {
+        if (_logMatches.Count == 0 || _logQuery.Length == 0)
+        {
+            return;
+        }
+
+        int highlightLimit = Math.Min(_logMatches.Count, MaxHighlightedMatches);
+        for (int i = 0; i < highlightLimit; i++)
+        {
+            if (i != _logMatchIndex)
+            {
+                HighlightMatchInRange(i, rangeStart, rangeEnd);
+            }
+        }
+
+        if (_logMatchIndex >= 0)
+        {
+            HighlightMatchInRange(_logMatchIndex, rangeStart, rangeEnd);
+        }
+    }
+
+    private void HighlightMatchInRange(int index, int rangeStart, int rangeEnd)
+    {
+        if (index < 0 || index >= _logMatches.Count || _logQuery.Length == 0)
+        {
+            return;
+        }
+
+        int offset = _logMatches[index];
+        int end = offset + _logQuery.Length;
+        if (end <= rangeStart || offset >= rangeEnd || end > _logTextBox.TextLength)
+        {
+            return;
+        }
+
+        PaintMatch(index, active: index == _logMatchIndex);
+    }
+
+    private void PaintMatch(int index, bool active)
+    {
+        if (index < 0 || index >= _logMatches.Count || _logQuery.Length == 0)
+        {
+            return;
+        }
+
+        int offset = _logMatches[index];
+        if (offset < 0 || offset + _logQuery.Length > _logTextBox.TextLength)
+        {
+            return;
+        }
+
+        bool highlighted = active || index < MaxHighlightedMatches;
+        _logTextBox.Select(offset, _logQuery.Length);
+        _logTextBox.SelectionBackColor = highlighted
+            ? (active ? Theme.Warning : MatchHighlightBack)
+            : Theme.LogBackground;
+        _logTextBox.SelectionColor = active ? Color.FromArgb(8, 12, 17) : LineColorAt(offset);
+    }
+
+    // The normal text color for the line that holds the offset. An inactive
+    // match must not erase the warning or error color of its line.
+    private Color LineColorAt(int offset)
+    {
+        string text = _logTextBox.Text;
+        if (text.Length == 0)
+        {
+            return Theme.LogText;
+        }
+
+        int lineStart = offset > 0 ? text.LastIndexOf('\n', Math.Min(offset - 1, text.Length - 1)) + 1 : 0;
+        int lineEnd = text.IndexOf('\n', Math.Min(offset, text.Length - 1));
+        if (lineEnd < 0)
+        {
+            lineEnd = text.Length;
+        }
+
+        int length = lineEnd - lineStart;
+        if (length > 0 && text[lineStart + length - 1] == '\r')
+        {
+            length--;
+        }
+
+        LogLineTone tone = length > 0
+            ? LogFormat.ClassifyLine(text.AsSpan(lineStart, length))
+            : LogLineTone.Normal;
+        return tone switch
+        {
+            LogLineTone.Error => Theme.Danger,
+            LogLineTone.Warning => Theme.Warning,
+            _ => Theme.LogText,
+        };
+    }
+
+    // ---------------------------------------------------------------------
     // Scrolling helpers for the read-only log box
     // ---------------------------------------------------------------------
 
@@ -1806,9 +3020,6 @@ public sealed class MainForm : Form
 
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
     private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
-
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
 
     [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
     private static extern int SetWindowTheme(IntPtr window, string subAppName, string? subIdList);
@@ -1868,5 +3079,15 @@ public sealed class MainForm : Form
         }
 
         SendMessage(_logTextBox.Handle, WmVerticalScroll, new IntPtr(SbBottom), IntPtr.Zero);
+    }
+
+    private void ScrollLogToTop()
+    {
+        if (!_logTextBox.IsHandleCreated)
+        {
+            return;
+        }
+
+        SendMessage(_logTextBox.Handle, WmVerticalScroll, new IntPtr(SbTop), IntPtr.Zero);
     }
 }
