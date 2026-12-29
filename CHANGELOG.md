@@ -53,6 +53,9 @@ This project uses [Semantic Versioning](https://semver.org/).
 - Tooltips and empty-list hints now say "the chosen drives" instead of "all
   local drives", so they match a restricted scan scope. Long excluded folder
   paths in the Options dialog can be scrolled sideways.
+- The main window now always opens centered on the primary screen, also when
+  another screen has the mouse pointer. On small screens it shrinks to fit
+  inside the screen.
 
 ## [1.0.0] - 2026-12-28
 

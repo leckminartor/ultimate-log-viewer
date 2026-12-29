@@ -35,6 +35,39 @@ public sealed class UiTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(1920, 1080, 1296, 839, 960, 620, 32, 312, 120, 1296, 839)]
+    [InlineData(1366, 768, 1296, 839, 960, 620, 32, 35, 16, 1296, 736)]
+    [InlineData(1280, 720, 1296, 839, 960, 620, 32, 16, 16, 1248, 688)]
+    [InlineData(1024, 768, 1296, 839, 960, 620, 32, 16, 16, 992, 736)]
+    [InlineData(800, 600, 1296, 839, 776, 576, 32, 12, 12, 776, 576)]
+    [InlineData(640, 480, 1296, 839, 640, 456, 32, 0, 12, 640, 456)]
+    [InlineData(1920, 1080, 1936, 1239, 1440, 930, 48, 24, 24, 1872, 1032)]
+    [InlineData(500, 400, 1296, 839, 500, 400, 32, 0, 0, 500, 400)]
+    public void Startup_window_fits_and_centers_on_the_primary_screen(
+        int screenWidth,
+        int screenHeight,
+        int desiredWidth,
+        int desiredHeight,
+        int minWidth,
+        int minHeight,
+        int margin,
+        int expectedX,
+        int expectedY,
+        int expectedWidth,
+        int expectedHeight)
+    {
+        Rectangle workArea = new(0, 0, screenWidth, screenHeight);
+
+        Rectangle bounds = MainForm.FitWindowToScreen(
+            workArea,
+            new Size(desiredWidth, desiredHeight),
+            new Size(minWidth, minHeight),
+            margin);
+
+        Assert.Equal(new Rectangle(expectedX, expectedY, expectedWidth, expectedHeight), bounds);
+    }
+
     [Fact]
     public void One_mouse_click_on_a_flat_button_raises_click_once()
     {

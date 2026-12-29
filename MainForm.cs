@@ -182,7 +182,8 @@ public sealed class MainForm : Form
         BackColor = Theme.Canvas;
         ForeColor = Theme.TextPrimary;
         AutoScaleMode = AutoScaleMode.None;
-        StartPosition = FormStartPosition.CenterScreen;
+        // The window is centered on the primary screen in OnLoad.
+        StartPosition = FormStartPosition.Manual;
         KeyPreview = true;
         DoubleBuffered = true;
         AllowDrop = true;
@@ -673,11 +674,11 @@ public sealed class MainForm : Form
             // The default window icon is fine if extraction fails.
         }
 
-        ApplyWindowMetrics();
-        Rectangle workArea = Screen.FromControl(this).WorkingArea;
-        int maxWidth = Math.Max(S(640), workArea.Width - S(32));
-        int maxHeight = Math.Max(S(440), workArea.Height - S(32));
-        ClientSize = new Size(Math.Min(S(1280), maxWidth), Math.Min(S(800), maxHeight));
+        Rectangle workArea = PrimaryWorkArea();
+        ApplyWindowMetrics(workArea);
+        ClientSize = new Size(S(1280), S(800));
+        // Always place the window in the middle of the first screen.
+        Bounds = FitWindowToScreen(workArea, Size, MinimumSize, S(32));
         LayoutAll();
     }
 
@@ -721,7 +722,7 @@ public sealed class MainForm : Form
     protected override void OnDpiChanged(DpiChangedEventArgs e)
     {
         base.OnDpiChanged(e);
-        ApplyWindowMetrics();
+        ApplyWindowMetrics(Screen.FromControl(this).WorkingArea);
         _logList.RefreshMetrics();
         ApplyDarkScrollbars();
         _countBadge.RefreshMetrics();
@@ -736,12 +737,32 @@ public sealed class MainForm : Form
         ApplyFilter(resetScroll: false);
     }
 
-    private void ApplyWindowMetrics()
+    private static Rectangle PrimaryWorkArea()
     {
-        Rectangle workArea = Screen.FromControl(this).WorkingArea;
+        Screen? primary = Screen.PrimaryScreen;
+        return primary?.WorkingArea ?? Screen.AllScreens[0].WorkingArea;
+    }
+
+    private void ApplyWindowMetrics(Rectangle workArea)
+    {
         int minWidth = Math.Min(S(960), Math.Max(S(640), workArea.Width - S(24)));
         int minHeight = Math.Min(S(620), Math.Max(S(440), workArea.Height - S(24)));
-        MinimumSize = new Size(minWidth, minHeight);
+        MinimumSize = new Size(Math.Min(minWidth, workArea.Width), Math.Min(minHeight, workArea.Height));
+    }
+
+    // Fits the window into the work area and centers it there. On small screens
+    // the window shrinks to leave a margin, but never below its minimum size.
+    internal static Rectangle FitWindowToScreen(Rectangle workArea, Size desiredOuterSize, Size minimumSize, int margin)
+    {
+        int maxWidth = Math.Max(minimumSize.Width, workArea.Width - margin);
+        int maxHeight = Math.Max(minimumSize.Height, workArea.Height - margin);
+        int width = Math.Min(desiredOuterSize.Width, maxWidth);
+        int height = Math.Min(desiredOuterSize.Height, maxHeight);
+        return new Rectangle(
+            workArea.Left + Math.Max(0, (workArea.Width - width) / 2),
+            workArea.Top + Math.Max(0, (workArea.Height - height) / 2),
+            width,
+            height);
     }
 
     protected override void OnLayout(LayoutEventArgs levent)
